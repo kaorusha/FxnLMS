@@ -582,7 +582,7 @@ def fan_tones(record_name: str, blades: int = FAN_BLADES) -> tuple:
     轉速來源：npz 裡有 rpm 欄位 (NIDAQ.py 錄音時存入) 時以它為準，檔案改名也不受影響；
     沒有這個欄位的錄音 (舊錄音、wav) 才從檔名讀，並做下面的檔名檢驗。
 
-    檔名檢驗：須為 <duty>_dual_<rpm>_<秒數>s，後面可接 _備註 與副檔名，
+    檔名檢驗：須為 <duty>_dual_<rpm>_<秒數>s (有 tach 通道的錄音是 <duty>_tach_<rpm>_<秒數>s)，後面可接 _備註 與副檔名，
     例如 100_dual_36159_60s.npz -> 36159 rpm -> (602.65, 3615.9) Hz。
     duty 須在 1-100、rpm 須大於 0，擋住缺欄位或 duty 與轉速填反的檔名。
 
@@ -602,9 +602,9 @@ def fan_tones(record_name: str, blades: int = FAN_BLADES) -> tuple:
             if 'rpm' in z:
                 f_rot = float(z['rpm']) / 60.0
                 return f_rot, blades * f_rot
-    m = re.fullmatch(r'(\d+)_dual_(\d+)_\d+(?:\.\d+)?s(?:[_.].*)?', name)
+    m = re.fullmatch(r'(\d+)_(?:dual|tach)_(\d+)_\d+(?:\.\d+)?s(?:[_.].*)?', name)
     if m is None:
-        raise ValueError(f"檔名不符合 <duty>_dual_<rpm>_<秒數>s: {name}")
+        raise ValueError(f"檔名不符合 <duty>_dual_<rpm>_<秒數>s 或 <duty>_tach_<rpm>_<秒數>s: {name}")
     duty, rpm = int(m.group(1)), int(m.group(2))
     if not (1 <= duty <= 100) or rpm <= 0:
         raise ValueError(f"檔名的 duty ({duty}) 須在 1-100、轉速 ({rpm}) 須大於 0，duty 與轉速是否填反？: {name}")
@@ -683,9 +683,10 @@ def load_and_scale_dsp_dac_output_data(file_path: str, dsp_full_scale_voltage: f
         fs_int, data = wavfile.read(file_path)
         fs = float(fs_int)
         metadata['original_dtype'] = str(data.dtype)
-        if data.ndim != 2 or data.shape[1] != 2:
-            raise ValueError("WAV 檔案必須為雙聲道 (Stereo) 格式")
-        
+        if data.ndim != 2 or data.shape[1] < 2:
+            raise ValueError("WAV 檔案至少要有兩個聲道 (Ref, Err)")
+        # NIDAQ.py 有錄 tach 時第三聲道是 tach，這裡用不到
+
         x_raw = data[:, 0]  # 取第一個聲道作為參考訊號
         d_raw = data[:, 1]  # 取第二個聲道作為誤差訊號
 
