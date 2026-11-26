@@ -1,0 +1,641 @@
+"""
+tach 參考與參考麥 FxNLMS 的 ANC 離線模擬
+
+用有 tach 的 NIDAQ 錄音 (2026-11-25 起：板子跑 PathMeasure，NI-9234 錄 J17 的 Ref、Err 與風扇 tach) 和韌體現在用的
+Ŝ (預設韌體 repo 的 measurements/anc_paths/second_path.bin，沒有這個檔時用 second_path.h)，在 48 kHz 核心上逐點模擬：
+
+  fw     韌體的 FxNLMS (anc_fxnlms.c)：參考麥 -> 400-4000 Hz 帶通 -> W (2048 階)，mu 0.01，x' 功率 IIR 平滑 (0.999)，
+         漏洩每 16 點套用一次，輸出限幅 0.9 加防飽和 (ANC_RESCALE)。回授中和假設完全 (F̂ = F)，參考就是錄音的 Ref。
+  tach   窄頻 FxLMS：每一階 k 一個複數權重 w_k，y = Re(sum w_k exp(j k phi))。phi 是由 tach 上升緣因果外插的轉子角度
+         (只用已經發生的上升緣，以最近 8 圈的平均轉速外插)。濾波參考用 Ŝ 在 k f0 的複數響應，步長依 |Ŝ(k f0)|^2 正規化
+         (加一個底，s_response)，每一階都以時間常數 tau 收斂 (--tau，可給多個值比較)；再依轉速把整組步長縮小到等效迴路
+         預測的最大放大量不超過 --max-db (sensitivity_peak、step_schedule)。所以 tau 是最快的時間常數：demo1646 的 Ŝ
+         在 100% 約 23 ms、50% 約 20 ms、30% 約 60 ms。不縮時 30%、50% 在 tau 5-10 ms 會發散 (見 run_tach)。
+         k f0 在 --tach-band 內的階才開，輸出同樣限幅 0.9 加防飽和 (整組 w 一起縮)。
+  table  tach 加上依轉速存權重 (gain scheduling)：f0 每 1 Hz 一格存一組 w_k。轉速到了存過的格子就直接拿那組來用並繼續調，
+         沒存過的格子沿用目前的 w。表先用同一段錄音從頭跑一遍建立 (等於這次運轉稍早已經經過這些轉速)，再從頭跑一次評估。
+         tach 每圈 2 個一樣的脈衝，分不出哪一個是第 0 個，所以奇數階的相位在重新開機後有 180 度的不確定；
+         表只能在同一次運轉內沿用 (這裡的兩遍是同一段錄音，上升緣的編號相同)。
+
+誤差麥 e = d + S * y。S 預設與 Ŝ 相同 (沒有模型誤差)，--s-true 可換成另一組 S 當真實路徑。
+錄音換成板子單位：J17 的電壓除以 J17_FULL_SCALE_VPEAK。ANC 從第 --start 秒開始 (之前 y = 0、權重不動)。
+
+評估 (和韌體 repo 的 tools/anc_labtest.py 同樣的量法)：0.5 秒 Hann 窗、每 0.25 秒一段的功率譜；音調 = k f0 +/-6 Hz 內的
+功率，f0 用這段時間 tach 的中位數；總量 60 Hz-20 kHz、A 加權總量、400-4000 Hz，以及 500 Hz-10 kHz 的 1/3 倍頻程中
+變大最多的一個 (正值 = 都沒變大)。這段時間內轉速變動超過 0.5% (例如轉速切換) 時，音調改用階次追蹤
+(tach_lock.order_amplitudes，跟著轉速走的 +/-7.5 Hz)。每個數字都是同一段時間 ANC 關 (d) 對 ANC 開 (e) 的 dB，
+正值 = 變小聲。穩態的段落另外用階次頻譜拆成線 (+/-0.05 Hz) 與裙邊 (0.05-2 Hz) 各降多少。
+
+這是模擬的上限：S 與 Ŝ 相同、回授中和完全、錄音中沒有人移動造成 S 改變；實驗室的數字會比較差。
+
+用法 (在 FxNLMS 資料夾)：
+    python tach_sim.py <錄音.npz> [--tau 0.005,0.02,0.1] [--table] [--segments 20-31,31-32.5,32.5-37,40-90] [--xlim 28-40]
+  輸出：印出各段的表，並在錄音旁存 <錄音名>_sim.png (Err 的 f0、6 f0 與總量對時間；--xlim 另存放大的一張)
+  與 <錄音名>_sim.txt (印出的內容)。
+"""
+import argparse
+import io
+import os
+import sys
+import time
+
+import numpy as np
+from scipy import signal
+from scipy.linalg import blas
+from scipy.ndimage import maximum_filter1d
+
+import NIDAQ
+import tach_lock
+from FxNLMS import (FIRMWARE_DIR, FW_FS, FW_W_TAPS, FW_MU, FW_LEAK, FW_EPSILON, FW_OUTPUT_LIMIT,
+                    load_anc_path_header)
+
+# J17 (板子 DAC 送出的麥克風訊號) 的滿刻度峰值電壓：把 NI 錄到的電壓換成板子單位 (ADC 滿刻度 = 1)。
+# 由同一顆風扇 100% 時參考麥的寬頻均方決定：韌體等待期間的狀態列 ref = -44.2 ~ -44.8 dB (板子單位，11/17-11/24 共 13 次)，
+# 11/25 NI 錄 J17 R 為 -42.0 dBV^2，相差 2.4 dB -> 1.32 V 峰值 (0.93 V rms)。8/4 的錄音 (ADAU1787 J23，以 ADC 滿刻度
+# 2.25 V rms 換算) 得 -43.9 dB，與狀態列差 0.5 dB，換算方式一致。
+J17_FULL_SCALE_VPEAK = 1.32
+
+# anc_fxnlms.h 裡 FxNLMS.py 沒有的設定
+FW_REF_BAND = (400, 4000)   # ANC_REF_BAND_400_4000，2026-11-18 起的預設 (FxNLMS.py 的 FW_REF_BAND 還是 400-5000)
+FW_PWR_ALPHA = 0.999        # ANC_PWR_SMOOTH_ALPHA
+FW_LEAK_INTERVAL = 16       # ANC_LEAK_INTERVAL
+
+RUNTIME_S = os.path.join(FIRMWARE_DIR, 'measurements', 'anc_paths', 'second_path.bin')
+HEADER_S = os.path.join(FIRMWARE_DIR, 'second_path.h')
+
+TONE_HW = 6.0               # anc_labtest.py：音調 = k f0 +/-6 Hz 內的功率
+PSD_SEG = 0.5               # anc_labtest.py：0.5 秒一段，每 0.25 秒一段
+STEADY_SPREAD = 0.005       # 段落內 f0 的 1-99 百分位差超過這個比例就改用階次追蹤
+REPORT_ORDERS = (1, 2, 3, 4, 5, 6, 12, 18)
+TABLE_BIN_HZ = 1.0          # 依轉速存權重的格寬 (f0)
+FLOOR_DB, FLOOR_HZ = -20.0, 400.0   # tach 步長正規化的底：每一階 +/-400 Hz 內最大 |Ŝ|^2 的 -20 dB (s_response)
+SENS_MAX_DB = 3.0           # tach 步長依轉速縮放到等效迴路的最大放大量不超過這個值 (sensitivity_peak)
+COLORS = {'ANC off': '#8a8a8a', 'fw': '#2a6fdb', 'table': '#8e44ad'}
+TACH_COLORS = ('#159a85', '#d9822b', '#c0392b', '#6b8e23')
+
+
+def load_path(fn: str) -> tuple:
+    """
+    讀路徑：.bin = 韌體開機時讀的 measurements/anc_paths/*.bin ("ANCP"、uint32 版本、路徑、取樣率、階數、108 bytes 註記、
+    float32 係數)，.h = second_path.h / feedback_path.h。
+
+    Returns:
+        tuple: (係數, 取樣率, 說明)
+    """
+    if fn.lower().endswith('.bin'):
+        raw = open(fn, 'rb').read()
+        if raw[:4] != b'ANCP':
+            raise ValueError(f'{fn}: 不是 ANCP 檔')
+        _, _, fs, taps = (int(v) for v in np.frombuffer(raw[4:20], '<u4'))
+        note = raw[20:128].rstrip(b'\0').decode('ascii', 'replace')
+        return np.frombuffer(raw[128:128 + 4 * taps], '<f4').astype(np.float64), fs, note
+    taps, fs = load_anc_path_header(fn)
+    with open(fn, encoding='utf-8') as f:
+        src = next((l.split(':', 1)[1].strip() for l in f if l.strip().startswith('* Source:')), '')
+    return taps, fs, src
+
+
+def causal_rotor(t_e: np.ndarray, ph_e: np.ndarray, t: np.ndarray, ppr: int = NIDAQ.PULSES_PER_REV,
+                 revs: int = 8) -> tuple:
+    """
+    即時系統拿得到的轉子角度：在時間 t 只用 t 以前的上升緣，從最後一個上升緣以最近 revs 圈的平均轉速外插。
+    上升緣本身有約 2 us (100%)、3 us (50%) rms 的抖動 (2026-11-25 錄音；16 倍升頻找邊緣也一樣，不是 NI 取樣造成的)，
+    只看上一圈的轉速會差 +/-0.5%；平均 8 圈後轉速變化 (例如轉速切換時每秒 290 Hz) 只落後約 2 Hz。
+
+    Returns:
+        tuple: (角度 rad, f0 Hz, 有效 (至少已經有 revs 圈))
+    """
+    i = np.searchsorted(t_e, t, side='right') - 1
+    ok = i >= revs * ppr
+    i = np.maximum(i, revs * ppr)
+    f0 = revs / (t_e[i] - t_e[i - revs * ppr])
+    return ph_e[i] + 2 * np.pi * (t - t_e[i]) * f0, f0, ok
+
+
+def run_fw(x, d, s_hat, s_true, start_n, band=FW_REF_BAND, mu=FW_MU, taps=FW_W_TAPS, leak=FW_LEAK,
+           eps=FW_EPSILON, limit=FW_OUTPUT_LIMIT, rescale=True, power='iir', leak_interval=FW_LEAK_INTERVAL):
+    """
+    韌體的 FxNLMS (anc_fxnlms.c 的 ANC_Process_Block)，每個核心取樣的順序相同：y = W * u (u 含這一點) -> 限幅 / 防飽和
+    -> e = d + S * y -> W -= mu e x' / (taps * Px' + eps)。回授中和完全，所以 u (帶通後的 Ref) 與 x' = Ŝ * u 不受 y 影響，
+    先整段算好。power='window' 改用最後 taps 點 x'^2 的和 (FxNLMS.run_fxnlms 的算法，比對用)。
+
+    Returns:
+        tuple: (e, y, 統計 dict)
+    """
+    N, L, Ls = len(d), taps, len(s_true)
+    u = signal.sosfilt(signal.butter(4, band, 'bandpass', fs=FW_FS, output='sos'), x)
+    xf = signal.fftconvolve(u, s_hat)[:N]
+    if power == 'iir':
+        pw = signal.lfilter([1 - FW_PWR_ALPHA], [1, -FW_PWR_ALPHA], xf * xf) * L
+    else:
+        c = np.r_[0.0, np.cumsum(xf * xf)]
+        pw = c[1:] - c[np.maximum(np.arange(1, N + 1) - L, 0)]
+    gain = mu / (pw + eps)
+    up = np.r_[np.zeros(L - 1), u]          # up[n:n+L] = u(n-L+1) ... u(n)
+    xfp = np.r_[np.zeros(L - 1), xf]
+    yp = np.zeros(N + Ls - 1)               # yp[n:n+Ls] = y(n-Ls+1) ... y(n)
+    sr = np.ascontiguousarray(s_true[::-1])
+    w = np.zeros(L)                         # 反轉存放，與 up 的順序相同
+    e = np.array(d, dtype=np.float64)
+    lk, lacc, lc, n_cap = 1.0 - leak, 1.0, 0, 0
+    daxpy = blas.daxpy
+    for n in range(start_n, N):
+        yn = w @ up[n:n + L]
+        ay = abs(yn)
+        if ay > limit:
+            n_cap += 1
+            if rescale:                     # 防飽和：W 乘上 限幅 / |y|，連同累積的漏洩一起套用
+                g = limit / ay
+                w *= lacc * g
+                lacc, lc = 1.0, 0
+                yn *= g
+            else:
+                yn = limit if yn > 0 else -limit
+        yp[n + Ls - 1] = yn
+        en = d[n] + sr @ yp[n:n + Ls]
+        e[n] = en
+        daxpy(xfp[n:n + L], w, a=-gain[n] * en)
+        lacc *= lk
+        lc += 1
+        if lc >= leak_interval:
+            w *= lacc
+            lacc, lc = 1.0, 0
+    return e, yp[Ls - 1:], {'capped': n_cap / max(N - start_n, 1)}
+
+
+def s_response(s_hat, floor_db=FLOOR_DB, floor_hz=FLOOR_HZ, band=None):
+    """
+    Ŝ 的頻率響應 (0.37 Hz 一點，用時線性內插) 與步長正規化的底：floor_hz > 0 時是每個頻率 +/-floor_hz 內最大的 |Ŝ|^2
+    再低 floor_db，否則是 band 內最大的 |Ŝ|^2 再低 floor_db。
+
+    Returns:
+        tuple: (H, 頻率軸 Hz, 底)
+    """
+    NF = 1 << 17
+    H = np.fft.rfft(s_hat, NF)
+    fg = np.arange(len(H)) * FW_FS / NF
+    P = np.abs(H) ** 2
+    if floor_hz > 0:
+        floor = maximum_filter1d(P, 2 * int(floor_hz / fg[1]) + 1, mode='nearest')
+    else:
+        floor = np.full_like(P, P[(fg >= band[0]) & (fg <= band[1])].max())
+    return H, fg, 10 ** (floor_db / 10) * floor
+
+
+def interp_c(f, fg, H):
+    return np.interp(f, fg, H.real) + 1j * np.interp(f, fg, H.imag)
+
+
+def sensitivity_peak(H, fg, f0, ks, Sk, g, fmax=6000.0):
+    """
+    轉速固定時，每階一個複數權重的窄頻 FxLMS 等於一個線性回授控制器 (Glover 1977)：
+        E = D / (1 - S C)，C(z) = -sum_k g_k / 2 [conj(Ŝ_k) / (z e^{-j w_k} - 1) + Ŝ_k / (z e^{j w_k} - 1)]
+    (g_k = 這一階的步長，w_k = 2 pi k f0 / fs)。在 k f0 上 |1/(1 - SC)| = 0 (消掉)；離開各階的地方會放大，
+    放大最多的地方就是迴路最接近發散的地方。2026-11-26 對照逐點模擬：預測 +12 dB 以上的設定都發散，6 dB 以下都穩。
+    這裡 S 用 Ŝ (沒有模型誤差)。
+
+    Returns:
+        tuple: (最大放大 dB, 在哪個頻率 Hz)；只看 20 Hz-fmax、離各階 2 Hz 以外
+    """
+    sel = (fg > 20) & (fg < fmax)
+    z = np.exp(2j * np.pi * fg[sel] / FW_FS)[:, None]
+    wk = (2 * np.pi * f0 / FW_FS) * ks[None, :]
+    C = -np.sum(g / 2 * (np.conj(Sk) / (z * np.exp(-1j * wk) - 1) + Sk / (z * np.exp(1j * wk) - 1)), axis=1)
+    sens = np.abs(1 / (1 - H[sel] * C))
+    sens *= np.min(np.abs(fg[sel][:, None] - f0 * ks[None, :]), axis=1) > 2.0
+    i = int(np.argmax(sens))
+    return 20 * np.log10(sens[i]), float(fg[sel][i])
+
+
+def step_schedule(H, fg, floor, f0_grid, K, band, mu, max_db):
+    """
+    每個 f0 (格點) 的步長縮放：各階步長 mu / (|Ŝ_k|^2 + 底) 一起乘上 s (0 < s <= 1)，取 sensitivity_peak 不超過
+    max_db 的最大 s。max_db 為 None 時不縮。
+
+    Returns:
+        tuple: (s, 縮放後的最大放大 dB, 在哪個頻率 Hz)，各為 f0_grid 長度的陣列
+    """
+    out = []
+    for f in f0_grid:
+        ks = K[(K * f >= band[0]) & (K * f <= band[1])]
+        if not len(ks):
+            out.append((1.0, 0.0, 0.0))
+            continue
+        Sk = interp_c(ks * f, fg, H)[None, :]
+        g = (mu / (np.abs(Sk) ** 2 + np.interp(ks * f, fg, floor)))
+        p, fp = sensitivity_peak(H, fg, f, ks, Sk, g)
+        s = 1.0
+        if max_db is not None and p > max_db:
+            lo, hi = 1e-4, 1.0
+            for _ in range(16):
+                mid = np.sqrt(lo * hi)
+                if sensitivity_peak(H, fg, f, ks, Sk, g * mid)[0] > max_db:
+                    hi = mid
+                else:
+                    lo = mid
+            s = lo
+            p, fp = sensitivity_peak(H, fg, f, ks, Sk, g * s)
+        out.append((s, p, fp))
+    return tuple(np.array(v) for v in zip(*out))
+
+
+def run_tach(d, s_hat, s_true, phi, f0, ok, start_n, orders, tau, band, limit=FW_OUTPUT_LIMIT, leak=FW_LEAK,
+             rescale=True, table=None, floor_db=FLOOR_DB, floor_hz=FLOOR_HZ, max_db=SENS_MAX_DB):
+    """
+    tach 參考的窄頻 FxLMS (見檔頭)。table：None = 不存權重；dict(w=, trained=) = 依轉速存權重，會就地更新。
+
+    步長：每一階 mu / (|Ŝ(k f0)|^2 + 底) (s_response)，再依轉速乘上 step_schedule 的縮放 s，讓等效迴路的最大放大量
+    不超過 max_db。只照 1/|Ŝ|^2 正規化會發散 (2026-11-26 模擬)：落在 Ŝ 凹陷裡的階 (demo1646 的 925 Hz 比 600 Hz 低
+    30 dB) 步長被放大，迴路在 Ŝ 大的頻率 (175 Hz 的箱體共振、600 Hz) 增益太高，加上那裡 3-12 ms 的群延遲；
+    30%、50% 在 tau 5-10 ms 發散。
+
+    Returns:
+        tuple: (e, y, 統計 dict：capped、schedule = (f0 格點, s, 最大放大 dB, 頻率))
+    """
+    N, Ls = len(d), len(s_true)
+    K = np.asarray(orders, dtype=np.float64)
+    mu = 2.0 / (tau * FW_FS)                # w 以 tau 秒的時間常數趨近 -D_k / S(k f0)
+    H, fg, floor = s_response(s_hat, floor_db, floor_hz, band)
+    lo, hi = np.min(f0[ok]), np.max(f0[ok])
+    f0_grid = np.arange(np.floor(lo / 4) * 4, hi + 4, 4.0)
+    s_grid, p_grid, fp_grid = step_schedule(H, fg, floor, f0_grid, K, band, mu, max_db)
+    yp = np.zeros(N + Ls - 1)
+    sr = np.ascontiguousarray(s_true[::-1])
+    e = np.array(d, dtype=np.float64)
+    w = np.zeros(len(K), dtype=np.complex128)
+    lk16 = (1.0 - leak) ** 16
+    n_cap = 0
+    if table is not None:
+        bins = np.round(f0 / TABLE_BIN_HZ).astype(np.int64)
+        tw, tt = table['w'], table['trained']
+        b_prev = bins[start_n]
+        if tt[b_prev]:
+            w = tw[b_prev].copy()
+    B = 4800
+    for b0 in range(start_n, N, B):
+        b1 = min(b0 + B, N)
+        m = b1 - b0
+        fk = f0[b0:b1, None] * K[None, :]
+        Sk = interp_c(fk, fg, H)
+        act = (fk >= band[0]) & (fk <= band[1]) & ok[b0:b1, None]
+        R = np.where(act, np.exp(1j * phi[b0:b1, None] * K[None, :]), 0.0)
+        s = np.interp(f0[b0:b1], f0_grid, s_grid)[:, None]
+        Rf = np.conj(Sk * R) * (s * mu / (np.abs(Sk) ** 2 + np.interp(fk, fg, floor)))
+        for j in range(m):
+            n = b0 + j
+            if table is not None and bins[n] != b_prev:
+                tw[b_prev] = w
+                tt[b_prev] = True
+                b_prev = bins[n]
+                if tt[b_prev]:
+                    w = tw[b_prev].copy()
+            yn = (w @ R[j]).real
+            ay = abs(yn)
+            if ay > limit:
+                n_cap += 1
+                if rescale:
+                    g = limit / ay
+                    w *= g
+                    yn *= g
+                else:
+                    yn = limit if yn > 0 else -limit
+            yp[n + Ls - 1] = yn
+            en = d[n] + sr @ yp[n:n + Ls]
+            e[n] = en
+            w -= en * Rf[j]
+            if not (n & 15):
+                w *= lk16
+    if table is not None:
+        tw[b_prev] = w
+        tt[b_prev] = True
+    return e, yp[Ls - 1:], {'capped': n_cap / max(N - start_n, 1),
+                            'schedule': (f0_grid, s_grid, p_grid, fp_grid)}
+
+
+def a_weight(f):
+    """A 加權 (IEC 61672) 的功率增益，與 anc_labtest.py 相同。"""
+    fa = np.maximum(f, 1.0)
+    ra = (12194 ** 2 * fa ** 4) / ((fa ** 2 + 20.6 ** 2) * np.sqrt((fa ** 2 + 107.7 ** 2) * (fa ** 2 + 737.9 ** 2))
+                                  * (fa ** 2 + 12194 ** 2))
+    return (ra * 10 ** (2.0 / 20)) ** 2
+
+
+def psd(s):
+    n = int(PSD_SEG * FW_FS)
+    return signal.welch(s, fs=FW_FS, window='hann', nperseg=n, noverlap=n // 2, detrend=False)
+
+
+def critical_band(fc):
+    """臨界頻寬 (Hz)，Zwicker 公式 (ECMA-74 的 tone-to-noise ratio 用)，與 anc_labtest.py 相同。"""
+    return 25 + 75 * (1 + 1.4 * (fc / 1000) ** 2) ** 0.69
+
+
+def prominence_limit(fc):
+    """ECMA-74：tone-to-noise ratio 到這麼多 dB 就算突出的音。"""
+    return 8.0 + 8.33 * np.log10(1000 / fc) if fc < 1000 else 8.0
+
+
+def tone_to_noise(f, p, fc, f0):
+    """音 (fc +/-TONE_HW) 對臨界頻帶內噪音 (去掉所有 k f0 +/-TONE_HW 的平均功率譜 x 頻寬) 的比值 (dB)。"""
+    cb = critical_band(fc)
+    far = np.abs(f - np.round(f / f0) * f0) > TONE_HW
+    noise = float(np.mean(p[(f >= fc - cb / 2) & (f < fc + cb / 2) & far])) * cb
+    tone = float(np.sum(p[np.abs(f - fc) <= TONE_HW + 1e-9])) * (f[1] - f[0])
+    return 10 * np.log10(tone / noise)
+
+
+def segment_metrics(d, sims, fs, a, b, f0_seg, t_e, ph_e, orders):
+    """一段時間 [a, b) 秒的各項降量 (dB，正值 = 變小聲)。sims = {名稱: e}。f0_seg：這段時間每個核心取樣的 f0。"""
+    sl = slice(int(a * fs), int(b * fs))
+    blk = int(0.1 * fs)                                                        # 轉速穩不穩看 0.1 秒平均
+    f0_blk = f0_seg[:len(f0_seg) // blk * blk].reshape(-1, blk).mean(axis=1)
+    lo, hi = np.percentile(f0_blk, [1, 99])
+    f0 = float(np.median(f0_seg))
+    steady = (hi - lo) / f0 <= STEADY_SPREAD
+    f, pd = psd(d[sl])
+    df = f[1] - f[0]
+    band = lambda p, l, h: float(np.sum(p[(f >= l) & (f < h)]) * df)          # noqa: E731
+    wa = a_weight(f)
+    centres = 1000 * 2.0 ** (np.arange(-3, 11) / 3)                            # 500 Hz - 10 kHz
+    out = {'f0': f0, 'spread': (hi - lo) / f0, 'steady': steady, 'rows': {}}
+    if steady:
+        # 所有 k f0 (到 20 kHz) +/-TONE_HW 佔 ANC 關的總量與 A 加權總量多少：全部拿掉時總量最多降多少
+        near = np.abs(f - np.round(f / f0) * f0) <= TONE_HW
+        near &= (f >= 0.5 * f0) & (f < 20000)
+        tot = (f >= 60) & (f < 20000)
+        out['share'] = (float(np.sum(pd[near & tot]) / np.sum(pd[tot])),
+                        float(np.sum((pd * wa)[near & tot]) / np.sum((pd * wa)[tot])))
+        out['tnr_off'] = {k: tone_to_noise(f, pd, k * f0, f0) for k in (1, 6)}
+    if not steady:
+        sel_e = (t_e >= a) & (t_e < b)
+        t_c, Ad = tach_lock.order_amplitudes(d, fs, t_e[sel_e], ph_e[sel_e], orders)
+    for name, e in sims.items():
+        _, pe = psd(e[sl])
+        r = {}
+        if steady:
+            for k in orders:
+                r[k] = 10 * np.log10(band(pd, k * f0 - TONE_HW, k * f0 + TONE_HW + 1e-9)
+                                     / band(pe, k * f0 - TONE_HW, k * f0 + TONE_HW + 1e-9))
+        else:
+            _, Ae = tach_lock.order_amplitudes(e, fs, t_e[sel_e], ph_e[sel_e], orders)
+            for k in orders:
+                r[k] = 10 * np.log10(np.mean(np.abs(Ad[k]) ** 2) / np.mean(np.abs(Ae[k]) ** 2))
+        r['total'] = 10 * np.log10(band(pd, 60, 20000) / band(pe, 60, 20000))
+        r['A'] = 10 * np.log10(band(pd * wa, 20, 20000) / band(pe * wa, 20, 20000))
+        r['400-4000'] = 10 * np.log10(band(pd, 400, 4000) / band(pe, 400, 4000))
+        oct3 = [(10 * np.log10(band(pd, c * 2 ** (-1 / 6), c * 2 ** (1 / 6)) / band(pe, c * 2 ** (-1 / 6), c * 2 ** (1 / 6))), c)
+                for c in centres]
+        r['worst'] = min(oct3)
+        if steady:
+            r['tnr'] = {k: tone_to_noise(f, pe, k * f0, f0) for k in (1, 6)}
+        out['rows'][name] = r
+    return out
+
+
+def line_skirt(d, sims, fs, a, b, t_e, ph_e, ks=(1, 6)):
+    """穩態段落：階次頻譜上線 (+/-0.05 Hz) 與裙邊 (0.05-2 Hz) 各降多少 (dB)。"""
+    sel = (t_e >= a) & (t_e < b)
+    te, pe_ = t_e[sel], ph_e[sel]
+    f0 = (len(te) - 1) / (te[-1] - te[0]) / NIDAQ.PULSES_PER_REV
+    od, Ud, _ = tach_lock.order_spectrum(d, fs, te, pe_)
+    out = {}
+    for name, e in sims.items():
+        oe, Ue, _ = tach_lock.order_spectrum(e, fs, te, pe_)
+        out[name] = {k: (tach_lock.band_dbv(od, Ud, k, 0, 0.05, f0) - tach_lock.band_dbv(oe, Ue, k, 0, 0.05, f0),
+                         tach_lock.band_dbv(od, Ud, k, 0.05, 2.0, f0) - tach_lock.band_dbv(oe, Ue, k, 0.05, 2.0, f0))
+                     for k in ks}
+    return out
+
+
+def print_segment(name_list, m, orders, ls=None):
+    hdr = '  '.join(f'{n:>9}' for n in name_list)
+    how = '音調 = k f0 +/-6 Hz (功率譜)' if m['steady'] else '音調 = 階次追蹤 +/-7.5 Hz (轉速在變)'
+    print(f"    f0 {m['f0']:.1f} Hz (0.1 秒平均的 1-99 百分位差 {100 * m['spread']:.2f}%)；{how}")
+    if 'share' in m:
+        s_tot, s_a = m['share']
+        print(f"    ANC 關時所有 k f0 +/-{TONE_HW:g} Hz 佔總量 {100 * s_tot:.0f}%、A 加權 {100 * s_a:.0f}%："
+              f"音全部拿掉，總量最多降 {-10 * np.log10(1 - s_tot):.1f} dB、A 加權 {-10 * np.log10(1 - s_a):.1f} dB")
+    print(f"    {'':>12}  {hdr}")
+    for k in orders:
+        lab = f'{k} f0' if k > 1 else 'f0'
+        lab = f"{lab} {k * m['f0']:.0f}"
+        print(f"    {lab:>12}  " + '  '.join(f"{m['rows'][n][k]:+9.1f}" for n in name_list))
+    for key, lab in (('total', '總量'), ('A', 'A 加權'), ('400-4000', '400-4000 Hz')):
+        print(f"    {lab:>12}  " + '  '.join(f"{m['rows'][n][key]:+9.1f}" for n in name_list))
+    print(f"    {'最差 1/3 oct':>12}  " + '  '.join(
+        f"{m['rows'][n]['worst'][0]:+5.1f}@{m['rows'][n]['worst'][1] / 1000:.1f}k".rjust(9) for n in name_list))
+    if 'tnr_off' in m:
+        for k in (1, 6):
+            lab = f'{k} f0' if k > 1 else 'f0'
+            print(f"    {lab + ' TNR':>12}  " + '  '.join(f"{m['rows'][n]['tnr'][k]:+9.1f}" for n in name_list)
+                  + f"   (ANC 關 {m['tnr_off'][k]:+.1f}，突出門檻 {prominence_limit(k * m['f0']):.1f} dB)")
+    if ls:
+        for k in next(iter(ls.values())):
+            lab = f'{k} f0' if k > 1 else 'f0'
+            print(f"    {lab + ' 線/裙邊':>12}  " + '  '.join(f"{ls[n][k][0]:+4.0f}/{ls[n][k][1]:+3.0f}".rjust(9)
+                                                         for n in name_list))
+
+
+def plot(fn, d, sims, fs, t_e, ph_e, f0_core, start_s, xlim=None):
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    SMOOTH = 10                     # 0.05 秒一點 x 10 = 0.5 秒的功率平均，讀得出趨勢
+    t_c, Ad = tach_lock.order_amplitudes(d, fs, t_e, ph_e, [1, 6])
+    H = int(round(tach_lock.HOP * fs))
+    nb = len(d) // H
+    sos = signal.butter(4, [60, 20000], 'bandpass', fs=fs, output='sos')
+    kern = np.ones(SMOOTH) / SMOOTH
+
+    def smooth_db(pw):
+        return 10 * np.log10(np.convolve(pw, kern, 'same') + 1e-30)
+
+    def total(s):
+        v = signal.sosfiltfilt(sos, s)[:nb * H].reshape(nb, H)
+        return (np.arange(nb) + 0.5) * H / fs, smooth_db(np.mean(v ** 2, axis=1))
+
+    fig, axes = plt.subplots(4, 1, figsize=(11, 10), sharex=True,
+                             gridspec_kw={'height_ratios': [3, 3, 3, 1.4]})
+    series = [('ANC off', d)] + list(sims.items())
+    tach_names = [n for n in sims if n.startswith('tach')]
+    for name, s in series:
+        color = COLORS.get(name) or TACH_COLORS[tach_names.index(name) % len(TACH_COLORS)]
+        A = Ad if name == 'ANC off' else tach_lock.order_amplitudes(s, fs, t_e, ph_e, [1, 6])[1]
+        for ax, k in zip(axes[:2], (1, 6)):
+            ax.plot(t_c, smooth_db(np.abs(A[k]) ** 2 / 2), lw=1.1, color=color, label=name)
+        tt, lv = total(s)
+        axes[2].plot(tt, lv, lw=1.1, color=color, label=name)
+    blk = int(0.1 * fs)
+    nf = len(f0_core) // blk
+    axes[3].plot((np.arange(nf) + 0.5) * 0.1, f0_core[:nf * blk].reshape(nf, blk).mean(axis=1), lw=1.0, color='0.3')
+    axes[0].set_ylabel('Err f0 (dBFS rms)')
+    axes[1].set_ylabel('Err 6 f0 (dBFS rms)')
+    axes[2].set_ylabel('Err 60 Hz-20 kHz\n(dBFS rms)')
+    axes[3].set_ylabel('f0 (Hz, 0.1 s)')
+    axes[3].set_xlabel('time in the recording (s)')
+    axes[0].set_title(f'{os.path.basename(fn)}: simulated Err, ANC from {start_s:g} s (dashed); '
+                      f'tones tracked with the tach, 0.5 s power means', fontsize=10)
+    for ax in axes:
+        ax.grid(True, color='0.9', lw=0.5)
+        ax.axvline(start_s, color='0.5', lw=0.6, ls='--')
+        for side in ('top', 'right'):
+            ax.spines[side].set_visible(False)
+    axes[0].legend(frameon=False, ncol=len(series), fontsize=8, loc='lower left')
+    if xlim:
+        axes[-1].set_xlim(*xlim)
+        for ax, ys in zip(axes, ([l.get_xydata() for l in ax.get_lines()] for ax in axes)):
+            vis = np.concatenate([p[(p[:, 0] >= xlim[0]) & (p[:, 0] <= xlim[1]), 1] for p in ys if len(p) > 1])
+            vis = vis[np.isfinite(vis)]
+            if len(vis):
+                pad = 0.05 * (vis.max() - vis.min() + 1e-9)
+                ax.set_ylim(vis.min() - pad, vis.max() + pad)
+    fig.tight_layout()
+    png = os.path.splitext(fn)[0] + ('_sim.png' if not xlim else f'_sim_{xlim[0]:g}-{xlim[1]:g}s.png')
+    fig.savefig(png, dpi=110)
+    plt.close(fig)
+    return png
+
+
+class Tee(io.TextIOBase):
+    def __init__(self, *streams):
+        self.streams = streams
+
+    def write(self, s):
+        for st in self.streams:
+            st.write(s)
+        return len(s)
+
+    def flush(self):
+        for st in self.streams:
+            st.flush()
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('file', help='有 tach 的 NIDAQ 錄音 (.npz)')
+    ap.add_argument('--tau', default='0.02', help='tach 窄頻 FxLMS 的收斂時間常數 (秒)，可給多個，預設 0.02')
+    ap.add_argument('--table', action='store_true', help='另跑依轉速存權重 (表先用同一段錄音建立，見檔頭)')
+    ap.add_argument('--table-tau', type=float, default=0.02, help='依轉速存權重那次的 tau (秒)，預設 0.02')
+    ap.add_argument('--no-fw', action='store_true', help='不跑韌體的 FxNLMS')
+    ap.add_argument('--band', default=f'{FW_REF_BAND[0]}-{FW_REF_BAND[1]}', help='韌體的參考帶通 (Hz)，預設 400-4000')
+    ap.add_argument('--tach-band', default='150-4000', help='tach 開哪些階：k f0 在這個範圍內 (Hz)，預設 150-4000')
+    ap.add_argument('--floor-db', type=float, default=FLOOR_DB,
+                    help=f'tach 步長正規化的底 (dB，相對於 --floor-hz 內最大的 |Ŝ|^2)，預設 {FLOOR_DB:g}')
+    ap.add_argument('--floor-hz', type=float, default=FLOOR_HZ,
+                    help=f'底取每一階 +/-這麼多 Hz 內的最大 |Ŝ|^2，預設 {FLOOR_HZ:g}；0 = 用 --tach-band 內的最大值')
+    ap.add_argument('--max-db', type=float, default=SENS_MAX_DB,
+                    help=f'tach 步長依轉速縮放，讓等效迴路預測的最大放大量不超過這個值 (dB)，預設 {SENS_MAX_DB:g}；'
+                         f'給負值 = 不縮放')
+    ap.add_argument('--s-hat', default=None, help='Ŝ (.bin 或 .h)，預設韌體現在讀的 anc_paths/second_path.bin')
+    ap.add_argument('--s-true', default=None, help='真實的 S (.bin 或 .h)，預設與 Ŝ 相同')
+    ap.add_argument('--start', type=float, default=1.0, help='ANC 開始的時間 (秒)，預設 1')
+    ap.add_argument('--seconds', type=float, default=None, help='只模擬錄音的前幾秒')
+    ap.add_argument('--segments', default=None, help='評估的時間段，例如 20-31,40-90 (秒)；預設 20 秒到結束')
+    ap.add_argument('--xlim', default=None, help='另存只畫這段時間的圖，例如 28-40 (秒) -> <錄音名>_sim_28-40s.png')
+    a = ap.parse_args()
+
+    out_txt = os.path.splitext(a.file)[0] + '_sim.txt'
+    buf = io.StringIO()
+    sys.stdout = Tee(sys.__stdout__, buf)
+    t_run = time.time()
+
+    z = np.load(a.file)
+    fs_rec = float(z['fs'])
+    tach = z['tach']
+    x = z['x'] / J17_FULL_SCALE_VPEAK
+    d = z['d'] / J17_FULL_SCALE_VPEAK
+    if a.seconds:
+        n = int(a.seconds * fs_rec)
+        x, d, tach = x[:n], d[:n], tach[:n]
+    t_e, ph_e = tach_lock.rotation_phase(tach, fs_rec)
+    g = np.gcd(int(fs_rec), FW_FS)
+    x = signal.resample_poly(x, FW_FS // g, int(fs_rec) // g)
+    d = signal.resample_poly(d, FW_FS // g, int(fs_rec) // g)
+    N = len(d)
+    phi, f0, ok = causal_rotor(t_e, ph_e, np.arange(N) / FW_FS)
+
+    s_hat_fn = a.s_hat or (RUNTIME_S if os.path.exists(RUNTIME_S) else HEADER_S)
+    s_hat, fs_s, note = load_path(s_hat_fn)
+    s_true, note_true = s_hat, '與 Ŝ 相同'
+    if a.s_true:
+        s_true, fs_t, note_true = load_path(a.s_true)
+        if fs_t != FW_FS:
+            raise ValueError(f'{a.s_true}: {fs_t} Hz，不是 {FW_FS} Hz 核心')
+    if fs_s != FW_FS:
+        raise ValueError(f'{s_hat_fn}: {fs_s} Hz，不是 {FW_FS} Hz 核心')
+    start_n = int(a.start * FW_FS)
+    fw_band = tuple(float(v) for v in a.band.split('-'))
+    tach_band = tuple(float(v) for v in a.tach_band.split('-'))
+    taus = [float(v) for v in a.tau.split(',') if v]
+
+    f0_med = float(np.median(f0[ok]))
+    orders = [k for k in range(1, int(tach_band[1] / (0.98 * f0.min())) + 2)]   # 轉速變動時各階進出頻帶由 act 決定
+    rep = [k for k in REPORT_ORDERS if k * f0_med < 0.45 * FW_FS]
+    print(f"{os.path.basename(a.file)}：{N / FW_FS:.1f} 秒，f0 中位數 {f0_med:.2f} Hz (tach 因果外插)，"
+          f"板子單位 = J17 電壓 / {J17_FULL_SCALE_VPEAK} V")
+    print(f"  Ref 寬頻 {10 * np.log10(np.mean(x ** 2)):.1f} dB、Err {10 * np.log10(np.mean(d ** 2)):.1f} dB (板子單位；"
+          f"韌體狀態列 100% 時 Ref 約 -44.4)")
+    print(f"  Ŝ：{os.path.relpath(s_hat_fn, os.path.dirname(os.path.abspath(__file__)))} ({note})；S：{note_true}")
+    max_db = a.max_db if a.max_db >= 0 else None
+    floor_txt = (f'每一階 +/-{a.floor_hz:g} Hz 內' if a.floor_hz > 0 else '頻帶內') + f'最大 |Ŝ|^2 的 {a.floor_db:g} dB'
+    print(f"  ANC 從 {a.start:g} 秒開始；fw = 韌體 FxNLMS (參考帶通 {fw_band[0]:g}-{fw_band[1]:g} Hz)；"
+          f"tach = 窄頻 FxLMS，k f0 在 {tach_band[0]:g}-{tach_band[1]:g} Hz 的階，步長正規化的底 = {floor_txt}，"
+          + (f"步長依轉速縮放到預測最大放大 {max_db:g} dB 以下" if max_db is not None else "步長不縮放"))
+    tach_kw = dict(floor_db=a.floor_db, floor_hz=a.floor_hz, max_db=max_db)
+
+    sims, stats = {}, {}
+    if not a.no_fw:
+        t0 = time.time()
+        e, y, st = run_fw(x, d, s_hat, s_true, start_n, band=fw_band)
+        sims['fw'], stats['fw'] = e, dict(st, y=y, sec=time.time() - t0)
+    for tau in taus:
+        t0 = time.time()
+        name = f'tach {1000 * tau:g}ms'
+        e, y, st = run_tach(d, s_hat, s_true, phi, f0, ok, start_n, orders, tau, tach_band, **tach_kw)
+        sims[name], stats[name] = e, dict(st, y=y, sec=time.time() - t0)
+    if a.table:
+        t0 = time.time()
+        nb = int(np.max(np.round(f0 / TABLE_BIN_HZ))) + 2
+        table = {'w': np.zeros((nb, len(orders)), dtype=np.complex128), 'trained': np.zeros(nb, dtype=bool)}
+        for _ in range(2):              # 第一遍建表，第二遍評估
+            e, y, st = run_tach(d, s_hat, s_true, phi, f0, ok, start_n, orders, a.table_tau, tach_band,
+                                table=table, **tach_kw)
+        sims['table'], stats['table'] = e, dict(st, y=y, sec=time.time() - t0, bins=int(table['trained'].sum()))
+
+    print('\n  輸出 (穩態 = 最後 20 秒)：')
+    for name, st in stats.items():
+        y = st['y']
+        ys = y[max(start_n, N - 20 * FW_FS):]
+        extra = f"，表 {st['bins']} 格" if 'bins' in st else ''
+        if 'schedule' in st:
+            fgd, sg, pg, fpg = st['schedule']
+            i = int(np.argmin(sg))
+            extra += (f"；步長縮放 x{sg.min():.2f}-{sg.max():.2f} (最小在 f0 {fgd[i]:.0f} Hz)，"
+                      f"預測最大放大 {pg.max():+.1f} dB (@ {fpg[int(np.argmax(pg))]:.0f} Hz)")
+        print(f"    {name:>11}: y rms {np.sqrt(np.mean(ys ** 2)):.3f}、峰值 {np.max(np.abs(ys)):.3f}，到限幅的取樣 "
+              f"{100 * st['capped']:.2f}%，模擬 {st['sec']:.0f} 秒{extra}")
+
+    if a.segments:
+        segs = [tuple(float(v) for v in s.split('-')) for s in a.segments.split(',') if s]
+    else:
+        segs = [(20.0, N / FW_FS)]
+    names = list(sims)
+    for s0, s1 in segs:
+        s1 = min(s1, N / FW_FS)
+        sel = (np.arange(N) >= s0 * FW_FS) & (np.arange(N) < s1 * FW_FS) & ok
+        m = segment_metrics(d, sims, FW_FS, s0, s1, f0[sel], t_e, ph_e, rep)
+        ls = line_skirt(d, sims, FW_FS, s0, s1, t_e, ph_e) if m['steady'] and s1 - s0 >= 5 else None
+        print(f"\n  {s0:g}-{s1:g} 秒，ANC 關 - 開 (dB，正值 = 變小聲)：")
+        print_segment(names, m, rep, ls)
+
+    pngs = [plot(a.file, d, sims, FW_FS, t_e, ph_e, f0, a.start)]
+    if a.xlim:
+        pngs.append(plot(a.file, d, sims, FW_FS, t_e, ph_e, f0, a.start, tuple(float(v) for v in a.xlim.split('-'))))
+    print(f"\n  圖：{'、'.join(pngs)}\n  表：{out_txt}\n  (共 {time.time() - t_run:.0f} 秒)")
+    sys.stdout = sys.__stdout__
+    with open(out_txt, 'w', encoding='utf-8') as fo:
+        fo.write(buf.getvalue())
+
+
+if __name__ == '__main__':
+    main()
