@@ -23,6 +23,9 @@ tach 參考與參考麥 FxNLMS 的 ANC 離線模擬
 加上兩個量測的差 (例如同一天出風口前有人 - 沒人的 S，模擬有人站到出風口前)。路徑可以是 .bin、.h 或韌體 repo 的
 pathmeas.py 量測 (.npz，用 tools/export_paths.py 的方法換成 48 kHz 核心的 2048 階；舊韌體的量測自動換算)。
 有 S 誤差時先印出各階的相位差：兩種做法都用 Ŝ 算梯度，差超過 90 度的頻率調整方向就是錯的。
+回授中和的誤差 (只影響 fw，tach 不用參考麥)：--f-true 換一組 F 當真實的回授路徑，或 --f-error G,T 把 F̂ 乘上 G dB、
+延遲 T 微秒當真實的 F，fw 的參考就多出 (F - F̂) * y (逐點算，慢約 7 倍)。2026-11-26：100% 時連回授中和都拿掉，f0 也只少
+2.5 dB (W 會把漏回參考麥的部分一起學進去)，所以 F̂ 的誤差不是實驗室 f0 只降 9-11 dB (模擬 +22) 的原因。
 錄音換成板子單位：J17 的電壓除以 J17_FULL_SCALE_VPEAK。ANC 從第 --start 秒開始 (之前 y = 0、權重不動)。
 
 評估 (和韌體 repo 的 tools/anc_labtest.py 同樣的量法)：0.5 秒 Hann 窗、每 0.25 秒一段的功率譜；音調 = k f0 +/-6 Hz 內的
@@ -69,6 +72,8 @@ FW_LEAK_INTERVAL = 16       # ANC_LEAK_INTERVAL
 
 RUNTIME_S = os.path.join(FIRMWARE_DIR, 'measurements', 'anc_paths', 'second_path.bin')
 HEADER_S = os.path.join(FIRMWARE_DIR, 'second_path.h')
+RUNTIME_F = os.path.join(FIRMWARE_DIR, 'measurements', 'anc_paths', 'feedback_path.bin')
+HEADER_F = os.path.join(FIRMWARE_DIR, 'feedback_path.h')
 LEGACY_BEFORE = '2026-11-05T18:00'   # 這之前的 pathmeas 量測是舊的 192 kHz 韌體 (48 kHz 核心從 11/5 18:16 那組開始)
 
 TONE_HW = 6.0               # anc_labtest.py：音調 = k f0 +/-6 Hz 內的功率
@@ -136,18 +141,27 @@ def causal_rotor(t_e: np.ndarray, ph_e: np.ndarray, t: np.ndarray, ppr: int = NI
 
 
 def run_fw(x, d, s_hat, s_true, start_n, band=FW_REF_BAND, mu=FW_MU, taps=FW_W_TAPS, leak=FW_LEAK,
-           eps=FW_EPSILON, limit=FW_OUTPUT_LIMIT, rescale=True, power='iir', leak_interval=FW_LEAK_INTERVAL):
+           eps=FW_EPSILON, limit=FW_OUTPUT_LIMIT, rescale=True, power='iir', leak_interval=FW_LEAK_INTERVAL,
+           f_delta=None):
     """
     韌體的 FxNLMS (anc_fxnlms.c 的 ANC_Process_Block)，每個核心取樣的順序相同：y = W * u (u 含這一點) -> 限幅 / 防飽和
-    -> e = d + S * y -> W -= mu e x' / (taps * Px' + eps)。回授中和完全，所以 u (帶通後的 Ref) 與 x' = Ŝ * u 不受 y 影響，
-    先整段算好。power='window' 改用最後 taps 點 x'^2 的和 (FxNLMS.run_fxnlms 的算法，比對用)。
+    -> e = d + S * y -> W -= mu e x' / (taps * Px' + eps)。power='window' 改用最後 taps 點 x'^2 的和
+    (FxNLMS.run_fxnlms 的算法，比對用)。
+
+    f_delta = F - F̂ (核心取樣，第 0 階乘 y(n-1)，和 feedback_path.h 相同)：回授中和沒扣乾淨、留在參考麥的喇叭聲。
+    韌體的參考是 u = 帶通(Ref + F * y - F̂ * y) = 帶通(錄音的 Ref) + (帶通 * f_delta) * y，x' = Ŝ * u，所以留下的部分
+    隨 y 改變，要逐點算 (_run_fw_feedback)。None = 回授中和完全，u 與 x' 不受 y 影響，先整段算好。
 
     Returns:
         tuple: (e, y, 統計 dict)
     """
     N, L, Ls = len(d), taps, len(s_true)
-    u = signal.sosfilt(signal.butter(4, band, 'bandpass', fs=FW_FS, output='sos'), x)
+    sos = signal.butter(4, band, 'bandpass', fs=FW_FS, output='sos')
+    u = signal.sosfilt(sos, x)
     xf = signal.fftconvolve(u, s_hat)[:N]
+    if f_delta is not None:
+        return _run_fw_feedback(d, s_hat, s_true, start_n, sos, u, xf, f_delta, mu, L, leak, eps, limit, rescale,
+                                leak_interval)
     if power == 'iir':
         pw = signal.lfilter([1 - FW_PWR_ALPHA], [1, -FW_PWR_ALPHA], xf * xf) * L
     else:
@@ -184,6 +198,56 @@ def run_fw(x, d, s_hat, s_true, start_n, band=FW_REF_BAND, mu=FW_MU, taps=FW_W_T
             w *= lacc
             lacc, lc = 1.0, 0
     return e, yp[Ls - 1:], {'capped': n_cap / max(N - start_n, 1)}
+
+
+def _run_fw_feedback(d, s_hat, s_true, start_n, sos, u0, xf0, f_delta, mu, L, leak, eps, limit, rescale,
+                     leak_interval):
+    """run_fw 加上回授中和的誤差：u(n) = u0(n) + sum_k G[k] y(n-1-k)，x'(n) = x'0(n) + sum_k H2[k] y(n-1-k)，
+    G = 帶通 * f_delta，H2 = Ŝ * G。x' 的功率照韌體逐點 IIR 平滑 (ANC 開始前 y = 0，用 x'0 先算好)。"""
+    N, Ls = len(d), len(s_true)
+    hb = signal.sosfilt(sos, np.r_[1.0, np.zeros(2047)])     # 帶通的脈衝響應，40 ms 內衰減完
+    G = np.convolve(hb, f_delta)
+    H2 = np.convolve(s_hat, G)
+    P = max(Ls, len(G), len(H2))
+    Gr, H2r, sr = (np.ascontiguousarray(h[::-1]) for h in (G, H2, s_true))
+    LG, LH = len(G), len(H2)
+    up = np.r_[np.zeros(L - 1), u0]                         # 開始後逐點覆寫成含回授的 u
+    xfp = np.r_[np.zeros(L - 1), xf0]
+    yp = np.zeros(N + P)                                     # yp[P + n] = y(n)
+    pw = float(signal.lfilter([1 - FW_PWR_ALPHA], [1, -FW_PWR_ALPHA], xf0[:start_n] ** 2)[-1]) if start_n else 0.0
+    w = np.zeros(L)
+    e = np.array(d, dtype=np.float64)
+    a1, b1 = FW_PWR_ALPHA, 1 - FW_PWR_ALPHA
+    lk, lacc, lc, n_cap = 1.0 - leak, 1.0, 0, 0
+    daxpy = blas.daxpy
+    for n in range(start_n, N):
+        q = P + n
+        un = u0[n] + Gr @ yp[q - LG:q]
+        up[n + L - 1] = un
+        xn = xf0[n] + H2r @ yp[q - LH:q]
+        xfp[n + L - 1] = xn
+        pw = a1 * pw + b1 * xn * xn
+        yn = w @ up[n:n + L]
+        ay = abs(yn)
+        if ay > limit:
+            n_cap += 1
+            if rescale:
+                g = limit / ay
+                w *= lacc * g
+                lacc, lc = 1.0, 0
+                yn *= g
+            else:
+                yn = limit if yn > 0 else -limit
+        yp[q] = yn
+        en = d[n] + sr @ yp[q - Ls + 1:q + 1]
+        e[n] = en
+        daxpy(xfp[n:n + L], w, a=-(mu / (pw * L + eps)) * en)
+        lacc *= lk
+        lc += 1
+        if lc >= leak_interval:
+            w *= lacc
+            lacc, lc = 1.0, 0
+    return e, yp[P:], {'capped': n_cap / max(N - start_n, 1)}
 
 
 def s_response(s_hat, floor_db=FLOOR_DB, floor_hz=FLOOR_HZ, band=None):
@@ -590,6 +654,10 @@ def main():
     ap.add_argument('--s-delta', default=None,
                     help='真實 S 再加上兩個量測的差 A,B (.npz/.bin/.h)，例如出風口前有人 - 沒人，模擬 S 跟著環境改變')
     ap.add_argument('--tag', default='', help='輸出檔名的標籤：<錄音名>_sim_<tag>.png/.txt (不同條件不互相覆蓋)')
+    ap.add_argument('--f-hat', default=None, help='F̂ (.bin、.h 或 .npz)，預設韌體現在讀的 anc_paths/feedback_path.bin')
+    ap.add_argument('--f-true', default=None, help='真實的回授路徑 F (.bin、.h 或 .npz)：fw 的回授中和留下 F - F̂')
+    ap.add_argument('--f-error', default=None,
+                    help='真實的 F = F̂ 乘上 G dB、延遲 T 微秒，例如 0,3 或 0.5,0 (給 G,T)；tach 不用參考麥，不受影響')
     a = ap.parse_args()
 
     suffix = '_sim' + (f'_{a.tag}' if a.tag else '')
@@ -656,6 +724,33 @@ def main():
         print(f"  S 與 Ŝ 在各階的相位差 (度，! = 超過 90)：" + ' '.join(
             f"{k}:{v:+.0f}" + ('!' if abs(v) > 90 else '') for k, v in zip(ks, err)))
         print(f"  {fw_band[0]:g}-{fw_band[1]:g} Hz：S - Ŝ 的能量為 Ŝ 的 {mag:+.1f} dB，相位差超過 90 度的頻率佔 {over:.1f}%")
+    f_delta = None
+    if a.f_true or a.f_error:
+        f_hat_fn = a.f_hat or (RUNTIME_F if os.path.exists(RUNTIME_F) else HEADER_F)
+        f_hat, fs_f, nf = load_path(f_hat_fn)
+        if a.f_true:
+            f_true, fs_t, nft = load_path(a.f_true)
+            if fs_t != FW_FS:
+                raise ValueError(f'{a.f_true}: {fs_t} Hz，不是 {FW_FS} Hz 核心')
+        else:
+            g_db, t_us = (float(v) for v in a.f_error.split(','))
+            NFf = 1 << 16
+            Hf = np.fft.rfft(f_hat, NFf)
+            ff = np.arange(len(Hf)) * FW_FS / NFf
+            f_true = np.fft.irfft(Hf * 10 ** (g_db / 20) * np.exp(-2j * np.pi * ff * t_us * 1e-6), NFf)[:len(f_hat) + 64]
+            nft = f'F̂ 乘上 {g_db:+g} dB、延遲 {t_us:+g} 微秒'
+        n = max(len(f_true), len(f_hat))
+        f_delta = np.pad(f_true, (0, n - len(f_true))) - np.pad(f_hat, (0, n - len(f_hat)))
+        NFf = 1 << 17
+        Ht, Hh = np.fft.rfft(f_true, NFf), np.fft.rfft(f_hat, NFf)
+        ffg = np.arange(len(Ht)) * FW_FS / NFf
+        errs = []
+        for k in (1, 2, 6):
+            r = interp_c(k * f0_med, ffg, Ht) / interp_c(k * f0_med, ffg, Hh)
+            errs.append(f"{k} f0 {20 * np.log10(abs(r)):+.2f} dB {np.degrees(np.angle(r)):+.1f} 度 "
+                        f"(F - F̂ 為 F̂ 的 {20 * np.log10(abs(r - 1)):+.1f} dB)")
+        print(f"  F̂：{os.path.relpath(f_hat_fn, os.path.dirname(os.path.abspath(__file__)))} ({nf})；真實的 F：{nft}")
+        print(f"  F 對 F̂：" + '；'.join(errs) + "。fw 的參考多出 (F - F̂) * y，tach 不受影響")
     max_db = a.max_db if a.max_db >= 0 else None
     floor_txt = (f'每一階 +/-{a.floor_hz:g} Hz 內' if a.floor_hz > 0 else '頻帶內') + f'最大 |Ŝ|^2 的 {a.floor_db:g} dB'
     print(f"  ANC 從 {a.start:g} 秒開始；fw = 韌體 FxNLMS (參考帶通 {fw_band[0]:g}-{fw_band[1]:g} Hz)；"
@@ -669,7 +764,7 @@ def main():
     sims, stats = {}, {}
     if not a.no_fw:
         t0 = time.time()
-        e, y, st = run_fw(x, d, s_hat, s_true, start_n, band=fw_band)
+        e, y, st = run_fw(x, d, s_hat, s_true, start_n, band=fw_band, f_delta=f_delta)
         sims['fw'], stats['fw'] = e, dict(st, y=y, sec=time.time() - t0)
     for tau in taus:
         t0 = time.time()
