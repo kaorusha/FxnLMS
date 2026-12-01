@@ -141,6 +141,27 @@ def causal_rotor(t_e: np.ndarray, ph_e: np.ndarray, t: np.ndarray, ppr: int = NI
     return ph_e[i] + 2 * np.pi * (t - t_e[i]) * f0, f0, ok
 
 
+def parse_band(text: str) -> tuple:
+    """'lo-hi' 或多段 'lo-hi+lo-hi@dB+...' (Hz；@dB = 這一段的增益，預設 0) -> ((lo, hi, dB), ...)"""
+    out = []
+    for s in text.split('+'):
+        rng, _, g = s.partition('@')
+        lo, hi = (float(v) for v in rng.split('-'))
+        out.append((lo, hi, float(g) if g else 0.0))
+    return tuple(out)
+
+
+def band_filter(x, band):
+    """
+    參考帶通：band = (lo, hi) 或多段 ((lo, hi[, dB]), ...)。每段是 4 階 Butterworth 帶通 (與 anc_ref_band.h 相同的設計)，
+    多段時乘上各自的增益後並聯相加 (只讓各個音附近進參考；韌體要多幾組雙二階段)。各段增益用來平衡 x' 裡各個音的
+    功率：W 共用一個依 x' 總功率正規化的步長，x' 大的音 (Ŝ 強的低頻) 會分走大部分的步長。
+    """
+    bands = (band,) if np.isscalar(band[0]) else band
+    return sum((10 ** (b[2] / 20) if len(b) > 2 else 1.0)
+               * signal.sosfilt(signal.butter(4, b[:2], 'bandpass', fs=FW_FS, output='sos'), x) for b in bands)
+
+
 def run_fw(x, d, s_hat, s_true, start_n, band=FW_REF_BAND, mu=FW_MU, taps=FW_W_TAPS, leak=FW_LEAK,
            eps=FW_EPSILON, limit=FW_OUTPUT_LIMIT, rescale=True, power='iir', leak_interval=FW_LEAK_INTERVAL,
            f_delta=None):
@@ -157,11 +178,10 @@ def run_fw(x, d, s_hat, s_true, start_n, band=FW_REF_BAND, mu=FW_MU, taps=FW_W_T
         tuple: (e, y, 統計 dict)
     """
     N, L, Ls = len(d), taps, len(s_true)
-    sos = signal.butter(4, band, 'bandpass', fs=FW_FS, output='sos')
-    u = signal.sosfilt(sos, x)
+    u = band_filter(x, band)
     xf = signal.fftconvolve(u, s_hat)[:N]
     if f_delta is not None:
-        return _run_fw_feedback(d, s_hat, s_true, start_n, sos, u, xf, f_delta, mu, L, leak, eps, limit, rescale,
+        return _run_fw_feedback(d, s_hat, s_true, start_n, band, u, xf, f_delta, mu, L, leak, eps, limit, rescale,
                                 leak_interval)
     if power == 'iir':
         pw = signal.lfilter([1 - FW_PWR_ALPHA], [1, -FW_PWR_ALPHA], xf * xf) * L
@@ -201,12 +221,14 @@ def run_fw(x, d, s_hat, s_true, start_n, band=FW_REF_BAND, mu=FW_MU, taps=FW_W_T
     return e, yp[Ls - 1:], {'capped': n_cap / max(N - start_n, 1)}
 
 
-def _run_fw_feedback(d, s_hat, s_true, start_n, sos, u0, xf0, f_delta, mu, L, leak, eps, limit, rescale,
+def _run_fw_feedback(d, s_hat, s_true, start_n, band, u0, xf0, f_delta, mu, L, leak, eps, limit, rescale,
                      leak_interval):
     """run_fw 加上回授中和的誤差：u(n) = u0(n) + sum_k G[k] y(n-1-k)，x'(n) = x'0(n) + sum_k H2[k] y(n-1-k)，
     G = 帶通 * f_delta，H2 = Ŝ * G。x' 的功率照韌體逐點 IIR 平滑 (ANC 開始前 y = 0，用 x'0 先算好)。"""
     N, Ls = len(d), len(s_true)
-    hb = signal.sosfilt(sos, np.r_[1.0, np.zeros(2047)])     # 帶通的脈衝響應，40 ms 內衰減完
+    hb = band_filter(np.r_[1.0, np.zeros(FW_FS // 2 - 1)], band)   # 帶通的脈衝響應 (先算 0.5 s)
+    tail = np.cumsum(hb[::-1] ** 2)[::-1]                          # 第 n 點以後剩下的能量
+    hb = hb[:max(2048, int(np.argmax(tail < 1e-6 * tail[0])))]     # 截在剩 -60 dB：400-4000 Hz 7 ms，窄帶約 110 ms
     G = np.convolve(hb, f_delta)
     H2 = np.convolve(s_hat, G)
     P = max(Ls, len(G), len(H2))
@@ -635,7 +657,10 @@ def main():
     ap.add_argument('--table', action='store_true', help='另跑依轉速存權重 (表先用同一段錄音建立，見檔頭)')
     ap.add_argument('--table-tau', type=float, default=0.02, help='依轉速存權重那次的 tau (秒)，預設 0.02')
     ap.add_argument('--no-fw', action='store_true', help='不跑韌體的 FxNLMS')
-    ap.add_argument('--band', default=f'{FW_REF_BAND[0]}-{FW_REF_BAND[1]}', help='韌體的參考帶通 (Hz)，預設 400-4000')
+    ap.add_argument('--band', default=f'{FW_REF_BAND[0]}-{FW_REF_BAND[1]}',
+                    help='韌體的參考帶通 (Hz)，預設 400-4000；多段用 + 連接、@dB 給該段增益，例如 280-330@-15+1780-1880 '
+                         '(並聯相加，見 band_filter)')
+    ap.add_argument('--fw-mu', type=float, default=FW_MU, help=f'韌體 FxNLMS 的步長，預設 {FW_MU:g} (ANC_MU)')
     ap.add_argument('--tach-band', default='150-4000', help='tach 開哪些階：k f0 在這個範圍內 (Hz)，預設 150-4000')
     ap.add_argument('--orders', default=None, help='tach 只開這些階 (仍要在 --tach-band 內)，例如 1,6；預設全部')
     ap.add_argument('--no-guard', action='store_true', help='tach 不加逐階發散保護 (見 run_tach)')
@@ -702,7 +727,7 @@ def main():
     if fs_s != FW_FS:
         raise ValueError(f'{s_hat_fn}: {fs_s} Hz，不是 {FW_FS} Hz 核心')
     start_n = int(a.start * FW_FS)
-    fw_band = tuple(float(v) for v in a.band.split('-'))
+    fw_band = parse_band(a.band)
     tach_band = tuple(float(v) for v in a.tach_band.split('-'))
     taus = [float(v) for v in a.tau.split(',') if v]
 
@@ -736,12 +761,14 @@ def main():
         Ht = np.fft.rfft(s_true, 2 * (len(fgs) - 1))
         ks = [k for k in orders if tach_band[0] <= k * f0_med <= tach_band[1]]
         err = [np.degrees(np.angle(interp_c(k * f0_med, fgs, Ht) / interp_c(k * f0_med, fgs, Hs))) for k in ks]
-        inb = (fgs >= fw_band[0]) & (fgs <= fw_band[1])
+        inb = np.zeros(len(fgs), dtype=bool)
+        for b in fw_band:
+            inb |= (fgs >= b[0]) & (fgs <= b[1])
         over = 100 * np.mean(np.abs(np.angle(Ht[inb] / Hs[inb])) > np.pi / 2)
         mag = 10 * np.log10(np.sum(np.abs(Ht[inb] - Hs[inb]) ** 2) / np.sum(np.abs(Hs[inb]) ** 2))
         print(f"  S 與 Ŝ 在各階的相位差 (度，! = 超過 90)：" + ' '.join(
             f"{k}:{v:+.0f}" + ('!' if abs(v) > 90 else '') for k, v in zip(ks, err)))
-        print(f"  {fw_band[0]:g}-{fw_band[1]:g} Hz：S - Ŝ 的能量為 Ŝ 的 {mag:+.1f} dB，相位差超過 90 度的頻率佔 {over:.1f}%")
+        print(f"  {a.band} Hz：S - Ŝ 的能量為 Ŝ 的 {mag:+.1f} dB，相位差超過 90 度的頻率佔 {over:.1f}%")
     f_delta = None
     if a.f_true or a.f_error:
         f_hat_fn = a.f_hat or (RUNTIME_F if os.path.exists(RUNTIME_F) else HEADER_F)
@@ -771,7 +798,7 @@ def main():
         print(f"  F 對 F̂：" + '；'.join(errs) + "。fw 的參考多出 (F - F̂) * y，tach 不受影響")
     max_db = a.max_db if a.max_db >= 0 else None
     floor_txt = (f'每一階 +/-{a.floor_hz:g} Hz 內' if a.floor_hz > 0 else '頻帶內') + f'最大 |Ŝ|^2 的 {a.floor_db:g} dB'
-    print(f"  ANC 從 {a.start:g} 秒開始；fw = 韌體 FxNLMS (參考帶通 {fw_band[0]:g}-{fw_band[1]:g} Hz)；"
+    print(f"  ANC 從 {a.start:g} 秒開始；fw = 韌體 FxNLMS (參考帶通 {a.band} Hz，mu {a.fw_mu:g})；"
           f"tach = 窄頻 FxLMS，k f0 在 {tach_band[0]:g}-{tach_band[1]:g} Hz 的"
           + (f"第 {a.orders} 階" if a.orders else "階") + f"，步長正規化的底 = {floor_txt}，"
           + (f"步長依轉速縮放到預測最大放大 {max_db:g} dB 以下" if max_db is not None else "步長不縮放"))
@@ -782,7 +809,7 @@ def main():
     sims, stats = {}, {}
     if not a.no_fw:
         t0 = time.time()
-        e, y, st = run_fw(x, d, s_hat, s_true, start_n, band=fw_band, f_delta=f_delta)
+        e, y, st = run_fw(x, d, s_hat, s_true, start_n, band=fw_band, mu=a.fw_mu, f_delta=f_delta)
         sims['fw'], stats['fw'] = e, dict(st, y=y, sec=time.time() - t0)
     for tau in taus:
         t0 = time.time()
