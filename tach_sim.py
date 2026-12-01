@@ -39,6 +39,7 @@ pathmeas.py 量測 (.npz，用 tools/export_paths.py 的方法換成 48 kHz 核�
 用法 (在 FxNLMS 資料夾)：
     python tach_sim.py <錄音.npz> [--tau 0.005,0.02,0.1] [--table] [--segments 20-31,31-32.5,32.5-37,40-90] [--xlim 28-40]
     python tach_sim.py <錄音.npz> --s-delta "<有人>.npz,<沒人>.npz" --tag seated
+    python tach_sim.py <錄音.npz> --boost 6:7:7 --tag lab6f0     (6 f0 調成實驗室的音量，見 --boost)
   輸出：印出各段的表，並在錄音旁存 <錄音名>_sim[_tag].png (Err 的 f0、6 f0 與總量對時間；--xlim 另存放大的一張)
   與 <錄音名>_sim[_tag].txt (印出的內容)。
 """
@@ -658,6 +659,9 @@ def main():
     ap.add_argument('--f-true', default=None, help='真實的回授路徑 F (.bin、.h 或 .npz)：fw 的回授中和留下 F - F̂')
     ap.add_argument('--f-error', default=None,
                     help='真實的 F = F̂ 乘上 G dB、延遲 T 微秒，例如 0,3 或 0.5,0 (給 G,T)；tach 不用參考麥，不受影響')
+    ap.add_argument('--boost', default=None,
+                    help='把錄音裡第 k 階 (k f0 +/-15 Hz，f0 用中位數) 放大：k:Err dB[:Ref dB]，可給多個，例如 6:7:7。'
+                         '實驗室 Err 上的 6 f0 比 11/25 的錄音大約 7 dB，輸出上限就是被它用掉的。只適用轉速穩定的錄音')
     a = ap.parse_args()
 
     suffix = '_sim' + (f'_{a.tag}' if a.tag else '')
@@ -703,6 +707,18 @@ def main():
     taus = [float(v) for v in a.tau.split(',') if v]
 
     f0_med = float(np.median(f0[ok]))
+    boost_txt = []
+    if a.boost:
+        spread = np.percentile(f0[ok], 99) / np.percentile(f0[ok], 1) - 1
+        if spread > 0.01:
+            raise ValueError(f'--boost 只適用轉速穩定的錄音：f0 的 1-99 百分位差 {100 * spread:.1f}%')
+        for spec in a.boost.split(','):
+            v = [float(u) for u in spec.split(':')]
+            k, be, br = int(v[0]), v[1], (v[2] if len(v) > 2 else 0.0)
+            sos = signal.butter(4, [k * f0_med - 15, k * f0_med + 15], 'bandpass', fs=FW_FS, output='sos')
+            d = d + (10 ** (be / 20) - 1) * signal.sosfiltfilt(sos, d)
+            x = x + (10 ** (br / 20) - 1) * signal.sosfiltfilt(sos, x)
+            boost_txt.append(f"{k} f0 ({k * f0_med:.0f} Hz +/-15) Err {be:+g} dB、Ref {br:+g} dB")
     orders = [k for k in range(1, int(tach_band[1] / (0.98 * f0.min())) + 2)]   # 轉速變動時各階進出頻帶由 act 決定
     if a.orders:
         orders = [int(k) for k in a.orders.split(',')]
@@ -712,6 +728,8 @@ def main():
     print(f"  Ref 寬頻 {10 * np.log10(np.mean(x ** 2)):.1f} dB、Err {10 * np.log10(np.mean(d ** 2)):.1f} dB (板子單位；"
           f"韌體狀態列 100% 時 Ref 約 -44.4)")
     print(f"  Ŝ：{os.path.relpath(s_hat_fn, os.path.dirname(os.path.abspath(__file__)))} ({note})；S：{note_true}")
+    if boost_txt:
+        print("  錄音放大 (上面的寬頻準位已含)：" + '；'.join(boost_txt))
     if not np.array_equal(s_true, s_hat):
         # 兩種做法都用 Ŝ 算梯度：某個頻率 S 與 Ŝ 差超過 90 度，那裡的調整方向就是錯的
         Hs, fgs, _ = s_response(s_hat)
