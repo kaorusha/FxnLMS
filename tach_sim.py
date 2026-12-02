@@ -677,6 +677,9 @@ def main():
     ap.add_argument('--seconds', type=float, default=None, help='只模擬錄音的前幾秒')
     ap.add_argument('--segments', default=None, help='評估的時間段，例如 20-31,40-90 (秒)；預設 20 秒到結束')
     ap.add_argument('--xlim', default=None, help='另存只畫這段時間的圖，例如 28-40 (秒) -> <錄音名>_sim_28-40s.png')
+    ap.add_argument('--save', action='store_true',
+                    help='另存 48 kHz 的 d (沒有 ANC) 與每個模擬的 e (float32) 到 <錄音名>_sim_<tag>.npz，'
+                         '給韌體 repo 的 tools/anc_labtest.py speed --sim，用和實驗室一樣的方法分析')
     ap.add_argument('--s-delta', default=None,
                     help='真實 S 再加上兩個量測的差 A,B (.npz/.bin/.h)，例如出風口前有人 - 沒人，模擬 S 跟著環境改變')
     ap.add_argument('--tag', default='', help='輸出檔名的標籤：<錄音名>_sim_<tag>.png/.txt (不同條件不互相覆蓋)')
@@ -860,6 +863,11 @@ def main():
     if a.xlim:
         pngs.append(plot(a.file, d, sims, FW_FS, t_e, ph_e, f0, a.start, tuple(float(v) for v in a.xlim.split('-')),
                           suffix))
+    if a.save:
+        out_npz = os.path.splitext(a.file)[0] + suffix + '.npz'
+        np.savez(out_npz, fs=FW_FS, start=a.start, d=d.astype(np.float32),
+                 **{'e_' + k.replace(' ', '_'): v.astype(np.float32) for k, v in sims.items()})
+        print(f"\n  訊號：{out_npz} (d 與 " + '、'.join('e_' + k.replace(' ', '_') for k in sims) + ')')
     print(f"\n  圖：{'、'.join(pngs)}\n  表：{out_txt}\n  (共 {time.time() - t_run:.0f} 秒)")
     sys.stdout = sys.__stdout__
     with open(out_txt, 'w', encoding='utf-8') as fo:
