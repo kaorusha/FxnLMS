@@ -4,8 +4,9 @@ tach 參考與參考麥 FxNLMS 的 ANC 離線模擬
 用有 tach 的 NIDAQ 錄音 (2026-11-25 起：板子跑 PathMeasure，NI-9234 錄 J17 的 Ref、Err 與風扇 tach) 和韌體現在用的
 Ŝ (預設韌體 repo 的 measurements/anc_paths/second_path.bin，沒有這個檔時用 second_path.h)，在 48 kHz 核心上逐點模擬：
 
-  fw     韌體的 FxNLMS (anc_fxnlms.c)：參考麥 -> 400-4000 Hz 帶通 -> W (2048 階)，mu 0.01，x' 功率 IIR 平滑 (0.999)，
-         漏洩每 16 點套用一次，輸出限幅 0.9 加防飽和 (ANC_RESCALE)。回授中和假設完全 (F̂ = F)，參考就是錄音的 Ref。
+  fw     韌體的 FxNLMS (anc_fxnlms.c)：參考麥 -> 400-4000 Hz 帶通 -> W (2048 階)，mu 0.02 (FxNLMS.FW_MU)，x' 功率 IIR
+         平滑 (0.999)，漏洩每 16 點套用一次，輸出限幅 0.9 加防飽和 (ANC_RESCALE)。回授中和假設完全 (F̂ = F)，
+         參考就是錄音的 Ref。
   tach   窄頻 FxLMS：每一階 k 一個複數權重 w_k，y = Re(sum w_k exp(j k phi))。phi 是由 tach 上升緣因果外插的轉子角度
          (只用已經發生的上升緣，以最近 8 圈的平均轉速外插)。濾波參考用 Ŝ 在 k f0 的複數響應，步長依 |Ŝ(k f0)|^2 正規化
          (加一個底，s_response)，每一階都以時間常數 tau 收斂 (--tau，可給多個值比較)；再依轉速把整組步長縮小到等效迴路
@@ -57,7 +58,7 @@ from scipy.ndimage import maximum_filter1d
 
 import NIDAQ
 import tach_lock
-from FxNLMS import (FIRMWARE_DIR, FW_FS, FW_W_TAPS, FW_MU, FW_LEAK, FW_EPSILON, FW_OUTPUT_LIMIT,
+from FxNLMS import (FIRMWARE_DIR, FW_FS, FW_W_TAPS, FW_MU, FW_LEAK, FW_EPSILON, FW_OUTPUT_LIMIT, FW_REF_BAND,
                     load_anc_path_header)
 
 # J17 (板子 DAC 送出的麥克風訊號) 的滿刻度峰值電壓：把 NI 錄到的電壓換成板子單位 (ADC 滿刻度 = 1)。
@@ -67,7 +68,6 @@ from FxNLMS import (FIRMWARE_DIR, FW_FS, FW_W_TAPS, FW_MU, FW_LEAK, FW_EPSILON, 
 J17_FULL_SCALE_VPEAK = 1.32
 
 # anc_fxnlms.h 裡 FxNLMS.py 沒有的設定
-FW_REF_BAND = (400, 4000)   # ANC_REF_BAND_400_4000，2026-11-18 起的預設 (FxNLMS.py 的 FW_REF_BAND 還是 400-5000)
 FW_PWR_ALPHA = 0.999        # ANC_PWR_SMOOTH_ALPHA
 FW_LEAK_INTERVAL = 16       # ANC_LEAK_INTERVAL
 
