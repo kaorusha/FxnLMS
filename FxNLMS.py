@@ -162,7 +162,8 @@ def run_fxnlms(x: np.ndarray,
             - y (array): 抗噪喇叭發出的反相波
             - w (array): 最終的濾波器權重
             - x_net (array): 經過回授中和後的參考訊號
-    與韌體仍有的差異：x' 功率用 filter_length 點的窗口總和 (韌體用 0.999 的 IIR 平滑)，運算為 float64 (韌體 float32)。
+    與韌體仍有的差異：x' 功率用 filter_length 點的窗口總和 (韌體用 0.999 的 IIR 平滑)，運算為 float64 (韌體 float32)；
+    沒有防飽和 (ANC_RESCALE) 與發散保護。和韌體逐點相同的版本 (含這兩項) 是 tach_sim.py 的 run_fw。
     Examples:
         >>> import generate_input_signal, setup_acoustic_paths, run_fxnlms, plot_results
         >>> # 模擬參數設定
