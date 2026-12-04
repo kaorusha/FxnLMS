@@ -34,7 +34,7 @@ FW_OUTPUT_LIMIT = 0.9      # 輸出限幅 ANC_SAFE_OUTPUT_LIMIT (2026-11-16 喇�
 FW_REF_BAND = (400, 4000)  # 迴路內參考帶通 (Hz)，ANC_REF_BAND_400_4000 (2026-11-18 起)
 FW_UPDATE_BAND = True      # ANC_UPDATE_BAND (2026-12-03)：e 與 x' 先過同一個參考帶通再更新 W，Px' 也用帶通後的 x'。
                            # 400 Hz 以下的轉速音少降 (tach_sim，mu 0.02：50% 的 f0 305 Hz 8.4 -> 4.9 dB、30% 的 191 Hz
-                           # 5.9 -> 1.5 dB)，帶通內的音多降約 1 dB，總量不變
+                           # 5.9 -> 1.5 dB)，帶通內的音相差約 ±1 dB，總量不變
 
 # 評估用的倍頻程頻帶，固定、不隨轉速改變
 OCTAVE_CENTERS = 1000 * 2.0 ** np.arange(-5, 5)   # 倍頻程中心 31.25 Hz ... 16 kHz，頻帶 fc/√2 ~ fc·√2
