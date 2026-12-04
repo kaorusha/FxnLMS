@@ -22,7 +22,7 @@ ADAU1787_FULL_SCALE_VPEAK = 0.707
 
 # 韌體 ANC 核心設定，模擬的預設值與韌體一致
 # (2026-11-11 起 anc_fxnlms.h 用同樣的 epsilon；參考帶通 400-1500 -> 400-5000 -> 2026-11-18 起 400-4000 Hz；
-#  限幅 2026-11-16 起為 0.9；mu 2026-12-02 起 0.02)
+#  限幅 2026-11-16 起為 0.9；mu 2026-12-02 起 0.02；2026-12-03 起 W 的更新只看參考帶通內 (FW_UPDATE_BAND))
 FW_FS = 48000              # ANC 核心取樣率 (Hz)
 FW_W_TAPS = 2048           # W(z) 階數
 FW_MU = 0.02               # ANC_MU，搭配迴路內參考帶通 FW_REF_BAND (2026-12-02 由 0.01 加倍)
@@ -32,6 +32,9 @@ FW_EPSILON = 1e-11         # 正規化分母底限 (板子單位，約為風扇�
 FW_OUTPUT_LIMIT = 0.9      # 輸出限幅 ANC_SAFE_OUTPUT_LIMIT (2026-11-16 喇叭測試：兩音峰值 0.92 連放 5 分鐘無失真；
                            # 100% duty 時 600 Hz 約需 0.2、3.6 kHz 約需 0.7)
 FW_REF_BAND = (400, 4000)  # 迴路內參考帶通 (Hz)，ANC_REF_BAND_400_4000 (2026-11-18 起)
+FW_UPDATE_BAND = True      # ANC_UPDATE_BAND (2026-12-03)：e 與 x' 先過同一個參考帶通再更新 W，Px' 也用帶通後的 x'。
+                           # 400 Hz 以下的轉速音少降 (tach_sim，mu 0.02：50% 的 f0 305 Hz 8.4 -> 4.9 dB、30% 的 191 Hz
+                           # 5.9 -> 1.5 dB)，帶通內的音多降約 1 dB，總量不變
 
 # 評估用的倍頻程頻帶，固定、不隨轉速改變
 OCTAVE_CENTERS = 1000 * 2.0 ** np.arange(-5, 5)   # 倍頻程中心 31.25 Hz ... 16 kHz，頻帶 fc/√2 ~ fc·√2
@@ -123,7 +126,8 @@ def run_fxnlms(x: np.ndarray,
                ref_sos: np.ndarray = None,
                F: np.ndarray = None,
                eps: float = FW_EPSILON,
-               clamp: float = FW_OUTPUT_LIMIT
+               clamp: float = FW_OUTPUT_LIMIT,
+               update_band: bool = FW_UPDATE_BAND
                ):
     """
     執行具備聲學回授中和(Feedback Neutralization) 的 FxNLMS 離線演算法模擬
@@ -149,6 +153,9 @@ def run_fxnlms(x: np.ndarray,
                          和 DSP 即時執行的位置相同。d 一律不濾波：誤差麥克風收到的是未濾波的真實聲音，
                          因此回傳的 e 與 d 可直接相減比較頻譜。
                          (不要用零相位濾波 x、d 訓練 W 後再拿未濾波的 x 計算：W 在帶外沒有被訓練，凍結後帶外會被放大)
+        update_band (bool): 有 ref_sos 時，W 的更新用 ref_sos 濾過的 e 與 x' (各一個因果濾波器)，x' 功率也用濾過的 x'，
+                         與韌體的 ANC_UPDATE_BAND 相同 (2026-12-03)：梯度是帶通內誤差功率的梯度，W 學不到帶通外的頻率。
+                         回傳的 e 仍是未濾波的。False = 舊的做法 (e 不濾波)
     Returns:
         tuple: (e, y, w, x_net)
             - e (array): 殘留噪音
@@ -190,6 +197,10 @@ def run_fxnlms(x: np.ndarray,
     feedback_cancels = len(F) == len(F_hat) and np.array_equal(F, F_hat)
     y_history = np.zeros(max(len(S), len(F_hat), len(F)))
     ref_filter = CausalSOSFilter(ref_sos) if ref_sos is not None else None
+    # W 的更新只看參考帶通內 (韌體 ANC_UPDATE_BAND)：e 與 x' 各過一個同樣的因果帶通
+    band_update = ref_sos is not None and update_band
+    e_filter = CausalSOSFilter(ref_sos) if band_update else None
+    xp_filter = CausalSOSFilter(ref_sos) if band_update else None
 
     for i in range(T):
         # a. 喇叭回授 (物理) 與回授中和 (Feedback Neutralization)：y_history[0] 此時為 y(n-1)
@@ -208,7 +219,9 @@ def run_fxnlms(x: np.ndarray,
         
         # b. 計算 Filtered-x (也就是 x_prime)：將參考訊號 x 通過 S_hat
         x_prime = np.dot(S_hat, x_history[:len(S_hat)])
-        
+        if xp_filter is not None:
+            x_prime = xp_filter.step(x_prime)   # W 的更新只看帶通內：x' 再過同一個帶通
+
         # 更新 Filtered-x 歷史紀錄
         x_prime_history[1:] = x_prime_history[:-1]
         x_prime_history[0] = x_prime
@@ -235,8 +248,9 @@ def run_fxnlms(x: np.ndarray,
         power = np.dot(x_prime_history, x_prime_history) 
         
         # 使用正規化公式更新權重
-        # w = w - mu * e[i] * x_prime_history
-        w = w * (1 - leak) - (mu / (power + eps)) * e[i] * x_prime_history
+        # w = w - mu * e[i] * x_prime_history (update_band：e 用帶通後的，x' 已在上面濾過)
+        e_upd = e_filter.step(e[i]) if e_filter is not None else e[i]
+        w = w * (1 - leak) - (mu / (power + eps)) * e_upd * x_prime_history
 
     # 計算收斂後的降噪量
     d_power = np.mean(d[-10000:]**2)  # 取最後 10000 個樣本的平均功率

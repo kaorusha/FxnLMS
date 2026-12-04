@@ -5,8 +5,9 @@ tach 參考與參考麥 FxNLMS 的 ANC 離線模擬
 Ŝ (預設韌體 repo 的 measurements/anc_paths/second_path.bin，沒有這個檔時用 second_path.h)，在 48 kHz 核心上逐點模擬：
 
   fw     韌體的 FxNLMS (anc_fxnlms.c)：參考麥 -> 400-4000 Hz 帶通 -> W (2048 階)，mu 0.02 (FxNLMS.FW_MU)，x' 功率 IIR
-         平滑 (0.999)，漏洩每 16 點套用一次，輸出限幅 0.9 加防飽和 (ANC_RESCALE)。回授中和假設完全 (F̂ = F)，
-         參考就是錄音的 Ref。
+         平滑 (0.999)，漏洩每 16 點套用一次，輸出限幅 0.9 加防飽和 (ANC_RESCALE)。W 的更新只看參考帶通內：e 與 x' 先過
+         同一個帶通 (ANC_UPDATE_BAND，2026-12-03；--no-update-band 用之前的做法)。回授中和假設完全 (F̂ = F)，參考就是
+         錄音的 Ref。
   tach   窄頻 FxLMS：每一階 k 一個複數權重 w_k，y = Re(sum w_k exp(j k phi))。phi 是由 tach 上升緣因果外插的轉子角度
          (只用已經發生的上升緣，以最近 8 圈的平均轉速外插)。濾波參考用 Ŝ 在 k f0 的複數響應，步長依 |Ŝ(k f0)|^2 正規化
          (加一個底，s_response)，每一階都以時間常數 tau 收斂 (--tau，可給多個值比較)；再依轉速把整組步長縮小到等效迴路
@@ -59,7 +60,7 @@ from scipy.ndimage import maximum_filter1d
 import NIDAQ
 import tach_lock
 from FxNLMS import (FIRMWARE_DIR, FW_FS, FW_W_TAPS, FW_MU, FW_LEAK, FW_EPSILON, FW_OUTPUT_LIMIT, FW_REF_BAND,
-                    load_anc_path_header)
+                    FW_UPDATE_BAND, load_anc_path_header)
 
 # J17 (板子 DAC 送出的麥克風訊號) 的滿刻度峰值電壓：把 NI 錄到的電壓換成板子單位 (ADC 滿刻度 = 1)。
 # 由同一顆風扇 100% 時參考麥的寬頻均方決定：韌體等待期間的狀態列 ref = -44.2 ~ -44.8 dB (板子單位，11/17-11/24 共 13 次)，
@@ -162,13 +163,54 @@ def band_filter(x, band):
                * signal.sosfilt(signal.butter(4, b[:2], 'bandpass', fs=FW_FS, output='sos'), x) for b in bands)
 
 
+class CausalBand:
+    """
+    band_filter 的逐點因果版本 (同樣的 4 階 Butterworth、多段並聯、各段增益)，給迴路內要逐點算的訊號：韌體 W 更新用的
+    帶通後誤差 (e_band) 與回授中和有誤差時的 x'。prime() 先讓一段訊號通過 (例如 ANC 開始前 e = d)，之後 step() 每次
+    一個取樣；狀態和 scipy sosfilt 的 zi 相同 (Direct Form II Transposed)。
+    """
+
+    def __init__(self, band):
+        bands = (band,) if np.isscalar(band[0]) else band
+        self.parts = []
+        for b in bands:
+            sos = signal.butter(4, b[:2], 'bandpass', fs=FW_FS, output='sos')
+            gain = 10 ** (b[2] / 20) if len(b) > 2 else 1.0
+            self.parts.append((gain, sos, [tuple(float(c) for c in row) for row in sos], [[0.0, 0.0] for _ in sos]))
+
+    def prime(self, x):
+        """整段 x 通過 (向量化)，留下最後的狀態；回傳濾波後的 x (和 band_filter 相同)"""
+        out = np.zeros(len(x))
+        if len(x):
+            for gain, sos, _, z in self.parts:
+                yb, zf = signal.sosfilt(sos, x, zi=np.array(z))
+                z[:] = zf.tolist()
+                out += gain * yb
+        return out
+
+    def step(self, v):
+        out = 0.0
+        for gain, _, rows, z in self.parts:
+            s = v
+            for (b0, b1, b2, _a0, a1, a2), zk in zip(rows, z):
+                o = b0 * s + zk[0]
+                zk[0] = b1 * s - a1 * o + zk[1]
+                zk[1] = b2 * s - a2 * o
+                s = o
+            out += gain * s
+        return out
+
+
 def run_fw(x, d, s_hat, s_true, start_n, band=FW_REF_BAND, mu=FW_MU, taps=FW_W_TAPS, leak=FW_LEAK,
            eps=FW_EPSILON, limit=FW_OUTPUT_LIMIT, rescale=True, power='iir', leak_interval=FW_LEAK_INTERVAL,
-           f_delta=None):
+           f_delta=None, update_band=FW_UPDATE_BAND):
     """
     韌體的 FxNLMS (anc_fxnlms.c 的 ANC_Process_Block)，每個核心取樣的順序相同：y = W * u (u 含這一點) -> 限幅 / 防飽和
     -> e = d + S * y -> W -= mu e x' / (taps * Px' + eps)。power='window' 改用最後 taps 點 x'^2 的和
     (FxNLMS.run_fxnlms 的算法，比對用)。
+
+    update_band (韌體 ANC_UPDATE_BAND，2026-12-03 起)：更新用的 e 與 x' 先過同一個參考帶通，Px' 也用帶通後的 x'，
+    W 學不到帶通外的頻率；False = 之前的韌體 (e 不濾波)。
 
     f_delta = F - F̂ (核心取樣，第 0 階乘 y(n-1)，和 feedback_path.h 相同)：回授中和沒扣乾淨、留在參考麥的喇叭聲。
     韌體的參考是 u = 帶通(Ref + F * y - F̂ * y) = 帶通(錄音的 Ref) + (帶通 * f_delta) * y，x' = Ŝ * u，所以留下的部分
@@ -180,9 +222,14 @@ def run_fw(x, d, s_hat, s_true, start_n, band=FW_REF_BAND, mu=FW_MU, taps=FW_W_T
     N, L, Ls = len(d), taps, len(s_true)
     u = band_filter(x, band)
     xf = signal.fftconvolve(u, s_hat)[:N]
+    eband = CausalBand(band) if update_band else None
+    if eband is not None:
+        eband.prime(d[:start_n])            # ANC 開始前 y = 0，e = d
     if f_delta is not None:
         return _run_fw_feedback(d, s_hat, s_true, start_n, band, u, xf, f_delta, mu, L, leak, eps, limit, rescale,
-                                leak_interval)
+                                leak_interval, update_band, eband)
+    if update_band:
+        xf = band_filter(xf, band)          # x' 再過同一個帶通 (韌體每個取樣都跑，等待期間也是)
     if power == 'iir':
         pw = signal.lfilter([1 - FW_PWR_ALPHA], [1, -FW_PWR_ALPHA], xf * xf) * L
     else:
@@ -212,7 +259,8 @@ def run_fw(x, d, s_hat, s_true, start_n, band=FW_REF_BAND, mu=FW_MU, taps=FW_W_T
         yp[n + Ls - 1] = yn
         en = d[n] + sr @ yp[n:n + Ls]
         e[n] = en
-        daxpy(xfp[n:n + L], w, a=-gain[n] * en)
+        eu = eband.step(en) if eband is not None else en
+        daxpy(xfp[n:n + L], w, a=-gain[n] * eu)
         lacc *= lk
         lc += 1
         if lc >= leak_interval:
@@ -222,9 +270,10 @@ def run_fw(x, d, s_hat, s_true, start_n, band=FW_REF_BAND, mu=FW_MU, taps=FW_W_T
 
 
 def _run_fw_feedback(d, s_hat, s_true, start_n, band, u0, xf0, f_delta, mu, L, leak, eps, limit, rescale,
-                     leak_interval):
+                     leak_interval, update_band=False, eband=None):
     """run_fw 加上回授中和的誤差：u(n) = u0(n) + sum_k G[k] y(n-1-k)，x'(n) = x'0(n) + sum_k H2[k] y(n-1-k)，
-    G = 帶通 * f_delta，H2 = Ŝ * G。x' 的功率照韌體逐點 IIR 平滑 (ANC 開始前 y = 0，用 x'0 先算好)。"""
+    G = 帶通 * f_delta，H2 = Ŝ * G。x' 的功率照韌體逐點 IIR 平滑 (ANC 開始前 y = 0，用 x'0 先算好)。
+    update_band：x' 逐點再過同一個帶通，更新用帶通後的 e (eband)。"""
     N, Ls = len(d), len(s_true)
     hb = band_filter(np.r_[1.0, np.zeros(FW_FS // 2 - 1)], band)   # 帶通的脈衝響應 (先算 0.5 s)
     tail = np.cumsum(hb[::-1] ** 2)[::-1]                          # 第 n 點以後剩下的能量
@@ -235,9 +284,11 @@ def _run_fw_feedback(d, s_hat, s_true, start_n, band, u0, xf0, f_delta, mu, L, l
     Gr, H2r, sr = (np.ascontiguousarray(h[::-1]) for h in (G, H2, s_true))
     LG, LH = len(G), len(H2)
     up = np.r_[np.zeros(L - 1), u0]                         # 開始後逐點覆寫成含回授的 u
-    xfp = np.r_[np.zeros(L - 1), xf0]
+    xband = CausalBand(band) if update_band else None       # x' 再過同一個帶通 (等待期間的部分先整段算)
+    xf_pre = xband.prime(xf0[:start_n]) if xband is not None else xf0[:start_n]
+    xfp = np.r_[np.zeros(L - 1), xf_pre, xf0[start_n:]]     # 開始後逐點覆寫
     yp = np.zeros(N + P)                                     # yp[P + n] = y(n)
-    pw = float(signal.lfilter([1 - FW_PWR_ALPHA], [1, -FW_PWR_ALPHA], xf0[:start_n] ** 2)[-1]) if start_n else 0.0
+    pw = float(signal.lfilter([1 - FW_PWR_ALPHA], [1, -FW_PWR_ALPHA], xf_pre ** 2)[-1]) if start_n else 0.0
     w = np.zeros(L)
     e = np.array(d, dtype=np.float64)
     a1, b1 = FW_PWR_ALPHA, 1 - FW_PWR_ALPHA
@@ -248,6 +299,8 @@ def _run_fw_feedback(d, s_hat, s_true, start_n, band, u0, xf0, f_delta, mu, L, l
         un = u0[n] + Gr @ yp[q - LG:q]
         up[n + L - 1] = un
         xn = xf0[n] + H2r @ yp[q - LH:q]
+        if xband is not None:
+            xn = xband.step(xn)
         xfp[n + L - 1] = xn
         pw = a1 * pw + b1 * xn * xn
         yn = w @ up[n:n + L]
@@ -264,7 +317,8 @@ def _run_fw_feedback(d, s_hat, s_true, start_n, band, u0, xf0, f_delta, mu, L, l
         yp[q] = yn
         en = d[n] + sr @ yp[q - Ls + 1:q + 1]
         e[n] = en
-        daxpy(xfp[n:n + L], w, a=-(mu / (pw * L + eps)) * en)
+        eu = eband.step(en) if eband is not None else en
+        daxpy(xfp[n:n + L], w, a=-(mu / (pw * L + eps)) * eu)
         lacc *= lk
         lc += 1
         if lc >= leak_interval:
@@ -661,6 +715,8 @@ def main():
                     help='韌體的參考帶通 (Hz)，預設 400-4000；多段用 + 連接、@dB 給該段增益，例如 280-330@-15+1780-1880 '
                          '(並聯相加，見 band_filter)')
     ap.add_argument('--fw-mu', type=float, default=FW_MU, help=f'韌體 FxNLMS 的步長，預設 {FW_MU:g} (ANC_MU)')
+    ap.add_argument('--no-update-band', action='store_true',
+                    help='fw 用 2026-12-03 以前的更新：e 不濾波 (韌體 ANC_UPDATE_BAND 0)')
     ap.add_argument('--tach-band', default='150-4000', help='tach 開哪些階：k f0 在這個範圍內 (Hz)，預設 150-4000')
     ap.add_argument('--orders', default=None, help='tach 只開這些階 (仍要在 --tach-band 內)，例如 1,6；預設全部')
     ap.add_argument('--no-guard', action='store_true', help='tach 不加逐階發散保護 (見 run_tach)')
@@ -801,7 +857,8 @@ def main():
         print(f"  F 對 F̂：" + '；'.join(errs) + "。fw 的參考多出 (F - F̂) * y，tach 不受影響")
     max_db = a.max_db if a.max_db >= 0 else None
     floor_txt = (f'每一階 +/-{a.floor_hz:g} Hz 內' if a.floor_hz > 0 else '頻帶內') + f'最大 |Ŝ|^2 的 {a.floor_db:g} dB'
-    print(f"  ANC 從 {a.start:g} 秒開始；fw = 韌體 FxNLMS (參考帶通 {a.band} Hz，mu {a.fw_mu:g})；"
+    print(f"  ANC 從 {a.start:g} 秒開始；fw = 韌體 FxNLMS (參考帶通 {a.band} Hz，mu {a.fw_mu:g}，"
+          + ("e 不濾波 (舊)" if a.no_update_band else "W 只學帶通內") + ")；"
           f"tach = 窄頻 FxLMS，k f0 在 {tach_band[0]:g}-{tach_band[1]:g} Hz 的"
           + (f"第 {a.orders} 階" if a.orders else "階") + f"，步長正規化的底 = {floor_txt}，"
           + (f"步長依轉速縮放到預測最大放大 {max_db:g} dB 以下" if max_db is not None else "步長不縮放"))
@@ -812,7 +869,8 @@ def main():
     sims, stats = {}, {}
     if not a.no_fw:
         t0 = time.time()
-        e, y, st = run_fw(x, d, s_hat, s_true, start_n, band=fw_band, mu=a.fw_mu, f_delta=f_delta)
+        e, y, st = run_fw(x, d, s_hat, s_true, start_n, band=fw_band, mu=a.fw_mu, f_delta=f_delta,
+                          update_band=not a.no_update_band)
         sims['fw'], stats['fw'] = e, dict(st, y=y, sec=time.time() - t0)
     for tau in taus:
         t0 = time.time()
