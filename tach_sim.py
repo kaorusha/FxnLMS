@@ -860,6 +860,7 @@ def main():
                          '實驗室 Err 上的 6 f0 比 11/25 的錄音大約 7 dB，輸出上限就是被它用掉的。只適用轉速穩定的錄音')
     ap.add_argument('--s-hat-gain', type=float, default=0.0,
                     help='Ŝ 乘上 G dB，例如舊旋鈕 (11/30 以前) 量的 Ŝ 換到新旋鈕：+7.5')
+    ap.add_argument('--no-tach', action='store_true', help='不跑 tach (只比較韌體的做法)')
     a = ap.parse_args()
 
     suffix = '_sim' + (f'_{a.tag}' if a.tag else '')
@@ -905,7 +906,7 @@ def main():
     start_n = int(a.start * FW_FS)
     fw_band = parse_band(a.band)
     tach_band = tuple(float(v) for v in a.tach_band.split('-'))
-    taus = [float(v) for v in a.tau.split(',') if v]
+    taus = [] if a.no_tach else [float(v) for v in a.tau.split(',') if v]
 
     f0_med = float(np.median(f0[ok]))
     boost_txt = []
