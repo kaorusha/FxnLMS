@@ -6,7 +6,7 @@ tach 參考與參考麥 FxNLMS 的 ANC 離線模擬
 
   fw     韌體的 FxNLMS (anc_fxnlms.c)：參考麥 -> 400-4000 Hz 帶通 -> W (2048 階)，mu 0.01 (FxNLMS.FW_MU)，x' 功率 IIR
          平滑 (0.999)，漏洩每 16 點套用一次，輸出限幅 0.9 加防飽和 (ANC_RESCALE)。W 的更新只看參考帶通內：e 與 x' 先過
-         同一個帶通 (ANC_UPDATE_BAND，2026-12-03；--no-update-band 用之前的做法)。三項發散保護 (FwGuards；--no-fw-guard
+         同一個帶通 (ANC_UPDATE_BAND，2026-12-03；--no-update-band 用之前的做法)。四項發散保護 (FwGuards；--no-fw-guard
          關)：判定後 y 淡出、W 停住，表上印出原因與時間。回授中和假設完全 (F̂ = F)，參考就是錄音的 Ref。
   tach   窄頻 FxLMS：每一階 k 一個複數權重 w_k，y = Re(sum w_k exp(j k phi))。phi 是由 tach 上升緣因果外插的轉子角度
          (只用已經發生的上升緣，以最近 8 圈的平均轉速外插)。濾波參考用 Ŝ 在 k f0 的複數響應，步長依 |Ŝ(k f0)|^2 正規化
@@ -71,11 +71,12 @@ J17_FULL_SCALE_VPEAK = 1.32
 # anc_fxnlms.h 裡 FxNLMS.py 沒有的設定
 FW_PWR_ALPHA = 0.999        # ANC_PWR_SMOOTH_ALPHA
 FW_LEAK_INTERVAL = 16       # ANC_LEAK_INTERVAL
-# 韌體的三項發散保護 (FwGuards)：判定後 y 在 FW_TRIP_FADE_S 內淡出到 0、W 停住
+# 韌體的四項發散保護 (FwGuards)：判定後 y 在 FW_TRIP_FADE_S 內淡出到 0、W 停住
 FW_TRIP_TAU = 0.25          # ANC_TRIP_TAU_S：之一 (截斷比例) 與之三 (低頻的 y) 的平均時間常數
 FW_TRIP_CLIP = 0.5          # ANC_TRIP_CLIP_FRACTION：之一
 FW_TRIP_ERR_DB, FW_TRIP_ERR_TAU, FW_TRIP_ERR_REF_TAU = 2.0, 1.0, 2.0   # ANC_TRIP_ERR_*：之二 (帶通內 Err 對基準)
 FW_TRIP_LOW_HZ, FW_TRIP_LOW_DBFS = 200.0, -30.0                       # ANC_TRIP_LOW_*：之三 (2026-12-03)
+FW_TRIP_W2, FW_TRIP_W2_EVERY = 10000.0, 16   # ANC_TRIP_W2：之四，W 的總能量 sum w^2 (2026-12-07)，韌體每 16 點算完一次
 FW_TRIP_FADE_S = 0.005      # ANC_TRIP_FADE_MS
 
 RUNTIME_S = os.path.join(FIRMWARE_DIR, 'measurements', 'anc_paths', 'second_path.bin')
@@ -209,15 +210,23 @@ class CausalBand:
 
 class FwGuards:
     """
-    韌體的三項發散保護 (anc_fxnlms.c 的 4b、4d、4e)，逐點：
+    韌體的四項發散保護 (anc_fxnlms.c 的 4b、4d、4e 與 W 總能量)，逐點：
       之一：截斷的取樣比例 (FW_TRIP_TAU 平均) 超過 FW_TRIP_CLIP。防飽和開著時 y 被縮放而不截斷，幾乎不會判定。
       之二：帶通內 Err (e_band) 的均方 (FW_TRIP_ERR_TAU 平均，從基準起算) 比喇叭沒出聲時的基準大 FW_TRIP_ERR_DB。
             基準是 ANC 開始前 (韌體的等待期間) 以 FW_TRIP_ERR_REF_TAU 平均，權重要超過 0.5 才判定，所以 ANC 開始前
             要有約 1.4 秒以上 (韌體等 15 秒；--start 預設 1 秒時之二不判定)。
       之三：送出的 y 經 FW_TRIP_LOW_HZ 的 4 階 Butterworth 低通，均方 (FW_TRIP_TAU 平均) 超過 FW_TRIP_LOW_DBFS。
+      之四：W 的總能量 sum w^2 超過 FW_TRIP_W2 (2026-12-07)；呼叫端每 FW_TRIP_W2_EVERY 點用 step_w2 查一次。
     判定後由呼叫端把 y 在 FW_TRIP_FADE_S 內淡出到 0、W 停住 (韌體之後一直靜音，直到按 SW3)。
     """
-    NAMES = {'clip': '之一 截斷', 'err': '之二 帶通內 Err', 'low': '之三 低頻的 y'}
+    NAMES = {'clip': '之一 截斷', 'err': '之二 帶通內 Err', 'low': '之三 低頻的 y', 'w2': '之四 W 總能量'}
+
+    def step_w2(self, w2):
+        """之四：w2 = 這時 W 的 sum w^2。第一次判定時回傳 'w2'，否則 None。"""
+        if self.reason is None and w2 > FW_TRIP_W2:
+            self.reason = 'w2'
+            return self.reason
+        return None
 
     def __init__(self, e_band_pre):
         self.a = 1.0 / (FW_TRIP_TAU * FW_FS)
@@ -336,6 +345,9 @@ def run_fw(x, d, s_hat, s_true, start_n, band=FW_REF_BAND, mu=FW_MU, taps=FW_W_T
                 eu = eb
             if gd is not None and trip is None and gd.step(clipped, eb * eb, yn):
                 trip = (gd.reason, (n - start_n) / FW_FS)
+        if (gd is not None and trip is None and (n - start_n) % FW_TRIP_W2_EVERY == 0
+                and gd.step_w2(float(w @ w) * lacc * lacc)):
+            trip = (gd.reason, (n - start_n) / FW_FS)
         if trip is not None:
             continue                        # W 從判定的這個取樣起停住
         daxpy(xfp[n:n + L], w, a=-gain[n] * eu)
@@ -411,6 +423,9 @@ def _run_fw_feedback(d, s_hat, s_true, start_n, band, u0, xf0, f_delta, mu, L, l
                 eu = eb
             if gd is not None and trip is None and gd.step(clipped, eb * eb, yn):
                 trip = (gd.reason, (n - start_n) / FW_FS)
+        if (gd is not None and trip is None and (n - start_n) % FW_TRIP_W2_EVERY == 0
+                and gd.step_w2(float(w @ w) * lacc * lacc)):
+            trip = (gd.reason, (n - start_n) / FW_FS)
         if trip is not None:
             continue
         daxpy(xfp[n:n + L], w, a=-(mu / (pw * L + eps)) * eu)
@@ -957,7 +972,7 @@ def main():
     print(f"  ANC 從 {a.start:g} 秒開始；fw = 韌體 FxNLMS (參考帶通 {a.band} Hz，mu {a.fw_mu:g}，"
           + ("e 不濾波 (舊)" if a.no_update_band else "W 只學帶通內") + "，"
           + ("不模擬發散保護" if a.no_fw_guard else
-             "三項發散保護" + ("；ANC 開始前不到 1.4 秒，之二不判定" if a.start < 1.4 else "")) + ")；"
+             "四項發散保護" + ("；ANC 開始前不到 1.4 秒，之二不判定" if a.start < 1.4 else "")) + ")；"
           f"tach = 窄頻 FxLMS，k f0 在 {tach_band[0]:g}-{tach_band[1]:g} Hz 的"
           + (f"第 {a.orders} 階" if a.orders else "階") + f"，步長正規化的底 = {floor_txt}，"
           + (f"步長依轉速縮放到預測最大放大 {max_db:g} dB 以下" if max_db is not None else "步長不縮放"))
