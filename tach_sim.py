@@ -858,6 +858,8 @@ def main():
     ap.add_argument('--boost', default=None,
                     help='把錄音裡第 k 階 (k f0 +/-15 Hz，f0 用中位數) 放大：k:Err dB[:Ref dB]，可給多個，例如 6:7:7。'
                          '實驗室 Err 上的 6 f0 比 11/25 的錄音大約 7 dB，輸出上限就是被它用掉的。只適用轉速穩定的錄音')
+    ap.add_argument('--s-hat-gain', type=float, default=0.0,
+                    help='Ŝ 乘上 G dB，例如舊旋鈕 (11/30 以前) 量的 Ŝ 換到新旋鈕：+7.5')
     a = ap.parse_args()
 
     suffix = '_sim' + (f'_{a.tag}' if a.tag else '')
@@ -895,6 +897,9 @@ def main():
             raise ValueError(f'--s-delta 要 {FW_FS} Hz 核心的路徑')
         s_true = s_true + ha - hb
         note_true = ('Ŝ' if not a.s_true else note_true) + f' + ({na} - {nb})'
+    if a.s_hat_gain:                    # 只改 Ŝ；沒給 --s-true 時真實的 S 仍是檔案裡的值
+        s_hat = s_hat * 10 ** (a.s_hat_gain / 20)
+        note += f'，乘上 {a.s_hat_gain:+g} dB'
     if fs_s != FW_FS:
         raise ValueError(f'{s_hat_fn}: {fs_s} Hz，不是 {FW_FS} Hz 核心')
     start_n = int(a.start * FW_FS)
