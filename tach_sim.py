@@ -4,7 +4,7 @@ tach 參考與參考麥 FxNLMS 的 ANC 離線模擬
 用有 tach 的 NIDAQ 錄音 (2026-11-25 起：板子跑 PathMeasure，NI-9234 錄 J17 的 Ref、Err 與風扇 tach) 和韌體現在用的
 Ŝ (預設韌體 repo 的 measurements/anc_paths/second_path.bin，沒有這個檔時用 second_path.h)，在 48 kHz 核心上逐點模擬：
 
-  fw     韌體的 FxNLMS (anc_fxnlms.c)：參考麥 -> 400-4000 Hz 帶通 -> W (2048 階)，mu 0.02 (FxNLMS.FW_MU)，x' 功率 IIR
+  fw     韌體的 FxNLMS (anc_fxnlms.c)：參考麥 -> 400-4000 Hz 帶通 -> W (2048 階)，mu 0.01 (FxNLMS.FW_MU)，x' 功率 IIR
          平滑 (0.999)，漏洩每 16 點套用一次，輸出限幅 0.9 加防飽和 (ANC_RESCALE)。W 的更新只看參考帶通內：e 與 x' 先過
          同一個帶通 (ANC_UPDATE_BAND，2026-12-03；--no-update-band 用之前的做法)。三項發散保護 (FwGuards；--no-fw-guard
          關)：判定後 y 淡出、W 停住，表上印出原因與時間。回授中和假設完全 (F̂ = F)，參考就是錄音的 Ref。
