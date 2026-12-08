@@ -8,6 +8,9 @@ tach 參考與參考麥 FxNLMS 的 ANC 離線模擬
          平滑 (0.999)，漏洩每 16 點套用一次，輸出限幅 0.9 加防飽和 (ANC_RESCALE)。W 的更新只看參考帶通內：e 與 x' 先過
          同一個帶通 (ANC_UPDATE_BAND，2026-12-03；--no-update-band 用之前的做法)。四項發散保護 (FwGuards；--no-fw-guard
          關)：判定後 y 淡出、W 停住，表上印出原因與時間。回授中和假設完全 (F̂ = F)，參考就是錄音的 Ref。
+  fw 線上 Ŝ (--ospm，run_fw_ospm)：同樣的韌體 FxNLMS，喇叭另外送出帶通的白雜訊 (探測雜訊)，Ŝ 用 NLMS 從探測雜訊學
+         到 Err 的路徑 (Eriksson 的做法)，x' 用當下的 Ŝ 逐點算；probe:<dBFS> 探測的 rms 固定，scaled:<dB> 探測在 Err 上
+         維持在帶通內殘差的 <dB>。給 Ŝ 是別的地方或很久以前量的 (--s-hat、--s-hat-gain) 時，看能不能自己修正。
   tach   窄頻 FxLMS：每一階 k 一個複數權重 w_k，y = Re(sum w_k exp(j k phi))。phi 是由 tach 上升緣因果外插的轉子角度
          (只用已經發生的上升緣，以最近 8 圈的平均轉速外插)。濾波參考用 Ŝ 在 k f0 的複數響應，步長依 |Ŝ(k f0)|^2 正規化
          (加一個底，s_response)，每一階都以時間常數 tau 收斂 (--tau，可給多個值比較)；再依轉速把整組步長縮小到等效迴路
@@ -78,6 +81,17 @@ FW_TRIP_ERR_DB, FW_TRIP_ERR_TAU, FW_TRIP_ERR_REF_TAU = 2.0, 1.0, 2.0   # ANC_TRI
 FW_TRIP_LOW_HZ, FW_TRIP_LOW_DBFS = 200.0, -30.0                       # ANC_TRIP_LOW_*：之三 (2026-12-03)
 FW_TRIP_W2, FW_TRIP_W2_EVERY = 10000.0, 16   # ANC_TRIP_W2：之四，W 的總能量 sum w^2 (2026-12-07)，韌體每 16 點算完一次
 FW_TRIP_FADE_S = 0.005      # ANC_TRIP_FADE_MS
+# 線上 Ŝ (run_fw_ospm)
+OSPM_MU = 0.01              # Ŝ 的 NLMS 步長 (對探測雜訊的功率正規化)
+OSPM_PWR_TAU = 0.05         # 探測雜訊功率的平滑 (秒)，給 NLMS 正規化
+OSPM_CTRL_TAU = 0.2         # scaled：帶通內殘差與探測在 Err 上的估計功率的平滑 (秒)
+OSPM_CTRL_EVERY = 480       # scaled：每 10 ms 調一次探測的增益
+OSPM_CTRL_EXP = 0.25        # scaled：每次往目標靠近 1/4 (dB)，每次最多變 x0.8-x1.25
+OSPM_START_DB = -30.0       # scaled：探測一開始的 rms (dBFS，y 的單位)
+OSPM_PROBE_DB = (-70.0, -15.0)   # scaled：探測 rms 的上下限 (dBFS)
+OSPM_TRACK_S = 0.1          # 每 0.1 秒記一次 Ŝ 對真實 S 的誤差
+OSPM_NFFT = 8192
+OSPM_NOTCH_R = 0.995         # 陷波器的極點半徑：-3 dB 寬約 (1 - r) fs / pi = 76 Hz，tach 外插的 f0 差 +/-0.5 Hz 時 6 f0 也蓋得住
 
 RUNTIME_S = os.path.join(FIRMWARE_DIR, 'measurements', 'anc_paths', 'second_path.bin')
 HEADER_S = os.path.join(FIRMWARE_DIR, 'second_path.h')
@@ -98,6 +112,7 @@ GUARD_STEADY = 0.005        # 0.2 秒內轉速變動小於這個比例才判定
 GUARD_RESET = 0.05          # 轉速離關掉時超過這個比例，那一階重新開
 COLORS = {'ANC off': '#8a8a8a', 'fw': '#2a6fdb', 'table': '#8e44ad'}
 TACH_COLORS = ('#159a85', '#d9822b', '#c0392b', '#6b8e23')
+OSPM_COLORS = ('#e8702a', '#5b2c83', '#b07d12', '#2e8b57')   # fw 線上 Ŝ 的各組 (--ospm)
 
 
 def load_path(fn: str) -> tuple:
@@ -437,6 +452,203 @@ def _run_fw_feedback(d, s_hat, s_true, start_n, band, u0, xf0, f_delta, mu, L, l
     return e, yp[P:], {'capped': n_cap / max(N - start_n, 1), 'trip': trip}
 
 
+class NotchBank:
+    """
+    k f0 的二階陷波器串接 (k f0 在 [lo, hi] 內的每一階一個)，逐點、時變：set_f0 依當下的 f0 更新係數 (階數改變時新的
+    那幾段從 0 開始)。H(z) = (1 - c z^-1 + z^-2) / (1 - r c z^-1 + r^2 z^-2)，c = 2 cos(2 pi k f0 / fs)。r 0.998
+    (-3 dB 寬約 30 Hz) 時 6 f0 在 3 Hz 外只少 14 dB，tach 外插的 f0 差一點就漏過去；預設 0.995 (約 76 Hz)，探測雜訊
+    每一階少約 2%。
+    """
+
+    def __init__(self, lo, hi, r=OSPM_NOTCH_R):
+        self.lo, self.hi, self.r = lo, hi, r
+        self.ks, self.c, self.z = [], [], []
+
+    def set_f0(self, f0):
+        ks = [k for k in range(1, 200) if self.lo <= k * f0 <= self.hi] if f0 > 0 else []
+        if ks != self.ks:
+            old = dict(zip(self.ks, self.z))
+            self.z = [old.get(k, [0.0, 0.0]) for k in ks]
+            self.ks = ks
+        self.c = [2.0 * np.cos(2 * np.pi * k * f0 / FW_FS) for k in ks]
+
+    def step(self, v):
+        r, r2 = self.r, self.r * self.r
+        for c, z in zip(self.c, self.z):
+            o = v + z[0]                         # b0 = 1 (DF2T)
+            z[0] = -c * v + r * c * o + z[1]
+            z[1] = v - r2 * o
+            v = o
+        return v
+
+
+def run_fw_ospm(x, d, s_hat, s_true, start_n, mode, level_db, band=FW_REF_BAND, mu=FW_MU, taps=FW_W_TAPS,
+                leak=FW_LEAK, eps=FW_EPSILON, limit=FW_OUTPUT_LIMIT, rescale=True, leak_interval=FW_LEAK_INTERVAL,
+                update_band=FW_UPDATE_BAND, guard=True, ospm_mu=OSPM_MU, probe_band=None, track_f=(), seed=1,
+                notch_f0=None):
+    """
+    韌體的 FxNLMS (run_fw，回授中和完全) 加上線上 Ŝ (online secondary-path modeling，Eriksson 的做法)：喇叭另外送出
+    帶通的白雜訊 v (探測雜訊)，Ŝ 用 NLMS 學 v 到 Err 的路徑：
+        e = d + S * (y + v)，v^ = Ŝ * v，f = e - v^，Ŝ += ospm_mu f v / (Lŝ Pv)
+    x' = Ŝ * u 用當下的 Ŝ 逐點算 (韌體也只能這樣，x' 的歷史是用當時的 Ŝ 算的)。W 的更新與發散保護之二用 f (扣掉
+    估計的探測聲；韌體要用之二的話也得這樣，否則探測本身就會讓帶通內 Err 超過基準)。發散保護判定後 y 與 v 一起淡出。
+      mode 'probe'：v 的 rms 固定為 level_db (dBFS，y 的單位)。
+      mode 'scaled'：v 的增益每 OSPM_CTRL_EVERY 點調整，讓探測在 Err 上的估計功率 (v^ 的均方) 維持在帶通內殘差 (f 經
+        參考帶通) 的 level_db (例如 -10)：音消掉、殘差變小時探測跟著變小，殘差變大 (例如 S 變了、開始發散) 時探測變大、
+        Ŝ 學得快 (Ma & Xiao, TASLP 2017 縮放探測的想法；這裡用帶通內的殘差功率，不另外抽出各個音)。
+    probe_band：探測雜訊的頻帶，預設和參考帶通相同 (Ŝ 在帶外沒有激發，維持給的值；W 與 x' 也只用到帶內)。
+    notch_f0 (每個核心取樣的 f0，例如 tach 的)：Ŝ 的更新先用 NotchBank 拿掉 f 裡殘留的風扇音，探測雜訊也過同一組陷波器
+    (濾波誤差、濾波回歸向量的 NLMS，Ŝ 不偏)；scaled 的殘差功率也用陷波後的。沒有陷波時，Err 上沒消掉的音遠大於
+    探測聲，Ŝ 正好在音的頻率學歪 (2026-12-08 測試：6 f0 的相位 5 秒內飄到 +152 度)。Ma & Xiao 2017 用帶通濾波器組
+    抽出殘留的音，做的是同一件事。
+    track_f：每 OSPM_TRACK_S 秒記下 Ŝ 在這些頻率對真實 S 的相位差，連同帶通內 |Ŝ - S|^2 / |S|^2 與探測的 rms。
+
+    Returns:
+        tuple: (e, 送出的 y + v, 統計 dict：capped、trip、probe_rms (最後 20 秒 v 的 rms)、track)
+    """
+    N, L, Ls, Lh = len(d), taps, len(s_true), len(s_hat)
+    u = band_filter(x, band)
+    P = max(L, Lh)
+    up = np.r_[np.zeros(P - 1), u]              # up[n + P - 1] = u(n)
+    rng = np.random.default_rng(seed)
+    xi = band_filter(rng.standard_normal(N + FW_FS), probe_band or band)[FW_FS:]   # 去掉濾波器起始的 1 秒
+    xi /= np.sqrt(np.mean(xi ** 2))
+    vp = np.zeros(N + Lh - 1)                   # vp[n + Lh - 1] = v(n)
+    yp = np.zeros(N + Ls - 1)                   # yp[n + Ls - 1] = y(n) + v(n)
+    sr = np.ascontiguousarray(s_true[::-1])
+    hr = np.array(s_hat[::-1], dtype=np.float64)   # Ŝ 反轉存放，與 up、vp 的順序相同 (會更新)
+    xband = CausalBand(band) if update_band else None
+    eband = CausalBand(band) if (update_band or guard or mode == 'scaled') else None
+    xf_pre = signal.fftconvolve(u[:start_n], s_hat)[:start_n]   # 等待期間：x' 用給的 Ŝ 整段算
+    if xband is not None:
+        xf_pre = xband.prime(xf_pre)
+    xfp = np.zeros(N + L - 1)
+    xfp[L - 1:L - 1 + start_n] = xf_pre
+    pw = float(signal.lfilter([1 - FW_PWR_ALPHA], [1, -FW_PWR_ALPHA], xf_pre ** 2)[-1]) if start_n else 0.0
+    eb_pre = eband.prime(d[:start_n]) if eband is not None else np.zeros(0)
+    gd = FwGuards(eb_pre) if guard else None
+    w = np.zeros(L)
+    e = np.array(d, dtype=np.float64)
+    ysent = np.zeros(N)
+    a1, b1 = FW_PWR_ALPHA, 1 - FW_PWR_ALPHA
+    lk, lacc, lc, n_cap = 1.0 - leak, 1.0, 0, 0
+    trip, og, fade = None, 1.0, 1.0 / (FW_TRIP_FADE_S * FW_FS)
+    g = 10 ** ((level_db if mode == 'probe' else OSPM_START_DB) / 20)
+    g_lo, g_hi = (10 ** (v / 20) for v in OSPM_PROBE_DB)
+    rho = 10 ** (level_db / 10)
+    a_v, a_c = 1.0 / (OSPM_PWR_TAU * FW_FS), 1.0 / (OSPM_CTRL_TAU * FW_FS)
+    pv = g * g
+    pf = pvh = 0.0
+    eps_s = Lh * 10 ** (-90 / 10)              # 探測 -90 dBFS 時的正規化底
+    if notch_f0 is not None:                    # Ŝ 的誤差 = 陷波(帶通(f))，回歸向量 = 陷波(帶通(v))，兩邊同樣的濾波
+        pbs = ((probe_band or band),) if np.isscalar((probe_band or band)[0]) else (probe_band or band)
+        lo_n, hi_n = min(b[0] for b in pbs), max(b[1] for b in pbs)
+        ntf, ntv, vband = NotchBank(lo_n, hi_n), NotchBank(lo_n, hi_n), CausalBand(probe_band or band)
+        if eband is None:
+            eband = CausalBand(band)
+            eband.prime(d[:start_n])
+        vqp = np.zeros(N + Lh - 1)              # vqp[n + Lh - 1] = 陷波(帶通(v))(n)
+    else:
+        ntf = ntv = vband = None
+        vqp = vp
+    every = int(round(OSPM_TRACK_S * FW_FS))
+    T = np.fft.rfft(s_true, OSPM_NFFT)
+    fgr = np.fft.rfftfreq(OSPM_NFFT, 1 / FW_FS)
+    pb = probe_band or band
+    inb = np.zeros(len(fgr), dtype=bool)
+    for b in ((pb,) if np.isscalar(pb[0]) else pb):     # (lo, hi) 或 parse_band 的多段
+        inb |= (fgr >= b[0]) & (fgr <= b[1])
+    kf = [int(round(f * OSPM_NFFT / FW_FS)) for f in track_f]
+    trk = {'t': [], 'err_db': [], 'ph': [], 'probe_db': []}
+
+    def track(n):
+        H = np.fft.rfft(hr[::-1], OSPM_NFFT)
+        trk['t'].append((n - start_n) / FW_FS)
+        trk['err_db'].append(10 * np.log10(np.sum(np.abs(H[inb] - T[inb]) ** 2) / np.sum(np.abs(T[inb]) ** 2)))
+        trk['ph'].append([np.degrees(np.angle(T[k] / H[k])) for k in kf])
+        trk['probe_db'].append(20 * np.log10(g + 1e-30))
+
+    track(start_n)
+    daxpy = blas.daxpy
+    for n in range(start_n, N):
+        if trip is not None and og <= 0.0:      # 判定後淡出完：y = v = 0，W、Ŝ 停住
+            e[n] = d[n] + sr @ yp[n:n + Ls]
+            continue
+        q = n + P - 1
+        xn = hr @ up[q - Lh + 1:q + 1]
+        if xband is not None:
+            xn = xband.step(xn)
+        xfp[n + L - 1] = xn
+        pw = a1 * pw + b1 * xn * xn
+        yn = w @ up[q - L + 1:q + 1]
+        ay = abs(yn)
+        clipped = False
+        if ay > limit:
+            n_cap += 1
+            if rescale and trip is None:
+                gg = limit / ay
+                w *= lacc * gg
+                lacc, lc = 1.0, 0
+                yn *= gg
+            else:
+                yn = limit if yn > 0 else -limit
+                clipped = True
+        vn = g * xi[n]
+        if trip is not None:
+            yn *= og
+            vn *= og
+            og = max(og - fade, 0.0)
+        vp[n + Lh - 1] = vn
+        yt = yn + vn
+        yp[n + Ls - 1] = yt
+        ysent[n] = yt
+        en = d[n] + sr @ yp[n:n + Ls]
+        e[n] = en
+        vh = hr @ vp[n:n + Lh]
+        fn = en - vh
+        eu = fn
+        fq = fn                                 # Ŝ 的誤差 (有陷波時是 陷波(帶通(f)))
+        if eband is not None:
+            eb = eband.step(fn)
+            if update_band:
+                eu = eb
+            if gd is not None and trip is None and gd.step(clipped, eb * eb, yt):
+                trip = (gd.reason, (n - start_n) / FW_FS)
+            if ntf is not None:
+                if (n - start_n) % 48 == 0:     # 每 1 ms 依當下的 f0 更新陷波器
+                    ntf.set_f0(notch_f0[n])
+                    ntv.set_f0(notch_f0[n])
+                fq = ntf.step(eb)
+                vqp[n + Lh - 1] = ntv.step(vband.step(vn))
+            if mode == 'scaled':
+                pf += a_c * ((fq if ntf is not None else eb) ** 2 - pf)
+                pvh += a_c * (vh * vh - pvh)
+        if (gd is not None and trip is None and (n - start_n) % FW_TRIP_W2_EVERY == 0
+                and gd.step_w2(float(w @ w) * lacc * lacc)):
+            trip = (gd.reason, (n - start_n) / FW_FS)
+        if (n - start_n) % every == 0 and n > start_n:
+            track(n)
+        if trip is not None:
+            continue
+        daxpy(xfp[n:n + L], w, a=-(mu / (pw * L + eps)) * eu)
+        lacc *= lk
+        lc += 1
+        if lc >= leak_interval:
+            w *= lacc
+            lacc, lc = 1.0, 0
+        vq = vqp[n + Lh - 1]
+        pv += a_v * (vq * vq - pv)
+        daxpy(vqp[n:n + Lh], hr, a=(ospm_mu / (Lh * pv + eps_s)) * fq)
+        if mode == 'scaled' and (n - start_n) % OSPM_CTRL_EVERY == 0 and pvh > 0.0 and pf > 0.0:
+            g *= min(max((rho * pf / pvh) ** OSPM_CTRL_EXP, 0.8), 1.25)
+            g = min(max(g, g_lo), g_hi)
+    track(N - 1)
+    tail = vp[Lh - 1 + max(start_n, N - 20 * FW_FS):Lh - 1 + N]     # 最後 20 秒的探測雜訊
+    return e, ysent, {'capped': n_cap / max(N - start_n, 1), 'trip': trip,
+                      'probe_rms': float(np.sqrt(np.mean(tail ** 2))),
+                      'track': {k: np.array(v) for k, v in trk.items()}}
+
+
 def s_response(s_hat, floor_db=FLOOR_DB, floor_hz=FLOOR_HZ, band=None):
     """
     Ŝ 的頻率響應 (0.37 Hz 一點，用時線性內插) 與步長正規化的底：floor_hz > 0 時是每個頻率 +/-floor_hz 內最大的 |Ŝ|^2
@@ -762,8 +974,10 @@ def plot(fn, d, sims, fs, t_e, ph_e, f0_core, start_s, xlim=None, suffix='_sim')
                              gridspec_kw={'height_ratios': [3, 3, 3, 1.4]})
     series = [('ANC off', d)] + list(sims.items())
     tach_names = [n for n in sims if n.startswith('tach')]
+    ospm_names = [n for n in sims if n.startswith('fw ')]
     for name, s in series:
-        color = COLORS.get(name) or TACH_COLORS[tach_names.index(name) % len(TACH_COLORS)]
+        color = COLORS.get(name) or (OSPM_COLORS[ospm_names.index(name) % len(OSPM_COLORS)] if name in ospm_names
+                                     else TACH_COLORS[tach_names.index(name) % len(TACH_COLORS)])
         A = Ad if name == 'ANC off' else tach_lock.order_amplitudes(s, fs, t_e, ph_e, [1, 6])[1]
         for ax, k in zip(axes[:2], (1, 6)):
             ax.plot(t_c, smooth_db(np.abs(A[k]) ** 2 / 2), lw=1.1, color=color, label=name)
@@ -860,8 +1074,15 @@ def main():
                          '實驗室 Err 上的 6 f0 比 11/25 的錄音大約 7 dB，輸出上限就是被它用掉的。只適用轉速穩定的錄音')
     ap.add_argument('--s-hat-gain', type=float, default=0.0,
                     help='Ŝ 乘上 G dB，例如舊旋鈕 (11/30 以前) 量的 Ŝ 換到新旋鈕：+7.5')
+    ap.add_argument('--ospm', default=None,
+                    help='另跑韌體 FxNLMS 加線上 Ŝ (run_fw_ospm)，逗號分隔：probe:<dBFS> = 探測雜訊 rms 固定 (y 的單位)，'
+                         '後面加 +notch = Ŝ 的更新先用 tach 的 k f0 陷波器拿掉殘留的風扇音，'
+                         'scaled:<dB> = 探測在 Err 上維持在帶通內殘差的 <dB>；例如 probe:-30,scaled:-10')
+    ap.add_argument('--ospm-mu', type=float, default=OSPM_MU, help=f'線上 Ŝ 的 NLMS 步長，預設 {OSPM_MU:g}')
     ap.add_argument('--no-tach', action='store_true', help='不跑 tach (只比較韌體的做法)')
     a = ap.parse_args()
+    if a.ospm and (a.f_true or a.f_error):
+        ap.error('--ospm 不能和 --f-true / --f-error 一起用 (線上 Ŝ 假設回授中和完全)')
 
     suffix = '_sim' + (f'_{a.tag}' if a.tag else '')
     out_txt = os.path.splitext(a.file)[0] + suffix + '.txt'
@@ -992,6 +1213,20 @@ def main():
         e, y, st = run_fw(x, d, s_hat, s_true, start_n, band=fw_band, mu=a.fw_mu, f_delta=f_delta,
                           update_band=not a.no_update_band, guard=not a.no_fw_guard)
         sims['fw'], stats['fw'] = e, dict(st, y=y, sec=time.time() - t0)
+    if a.ospm and not a.no_fw:
+        print(f"  線上 Ŝ：探測雜訊在 {a.band} Hz，Ŝ 的 NLMS 步長 {a.ospm_mu:g}；W 的更新與之二用扣掉估計探測聲的 f")
+        f0_notch = np.where(ok, f0, f0_med)
+        for spec in a.ospm.split(','):
+            mode, _, lv = spec.strip().partition(':')
+            lv, notch = (lv[:-len('+notch')], True) if lv.endswith('+notch') else (lv, False)
+            if mode not in ('probe', 'scaled') or not lv:
+                ap.error(f'--ospm {spec}：要 probe:<dBFS> 或 scaled:<dB>，可加 +notch')
+            t0 = time.time()
+            name = f'fw {mode}{float(lv):+g}dB' + (' notch' if notch else '')
+            e, y, st = run_fw_ospm(x, d, s_hat, s_true, start_n, mode, float(lv), band=fw_band, mu=a.fw_mu,
+                                   update_band=not a.no_update_band, guard=not a.no_fw_guard, ospm_mu=a.ospm_mu,
+                                   track_f=(f0_med, 6 * f0_med), notch_f0=f0_notch if notch else None)
+            sims[name], stats[name] = e, dict(st, y=y, sec=time.time() - t0)
     for tau in taus:
         t0 = time.time()
         name = f'tach {1000 * tau:g}ms'
@@ -1023,8 +1258,23 @@ def main():
             extra += '；保護關掉：' + ('、'.join(f"{k} f0 ({t:.2f} 秒，f0 {f:.0f} Hz)" for k, t, f in st['trips'][:8])
                                     + (f" 等 {len(st['trips'])} 次" if len(st['trips']) > 8 else '')
                                     if st['trips'] else '沒有')
+        if 'probe_rms' in st:
+            extra += f"；最後 20 秒的探測雜訊 rms {20 * np.log10(st['probe_rms'] + 1e-30):.1f} dBFS (y 含探測)"
         print(f"    {name:>11}: y rms {np.sqrt(np.mean(ys ** 2)):.3f}、峰值 {np.max(np.abs(ys)):.3f}，到限幅的取樣 "
               f"{100 * st['capped']:.2f}%，模擬 {st['sec']:.0f} 秒{extra}")
+    trk_names = [n for n in stats if 'track' in stats[n]]
+    if trk_names:
+        marks = [0.0, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 40.0]
+        print(f"\n  線上 Ŝ 對真實 S (ANC 開始後的秒數)：誤差 = {a.band} Hz 內 |Ŝ - S|^2 / |S|^2 (dB)，"
+              f"相位 = S 對 Ŝ 在 f0 {f0_med:.0f} Hz / 6 f0 {6 * f0_med:.0f} Hz (度)，探測 = rms (dBFS)")
+        for n_ in trk_names:
+            tr = stats[n_]['track']
+            idx = [int(np.argmin(np.abs(tr['t'] - m))) for m in marks if m <= tr['t'][-1]] + [len(tr['t']) - 1]
+            print(f"    {n_}")
+            print("      秒     " + ''.join(f"{tr['t'][i]:>13.1f}" for i in idx))
+            print("      誤差   " + ''.join(f"{tr['err_db'][i]:>13.1f}" for i in idx))
+            print("      相位   " + ''.join(f"{tr['ph'][i][0]:>+6.0f}/{tr['ph'][i][1]:<+6.0f}" for i in idx))
+            print("      探測   " + ''.join(f"{tr['probe_db'][i]:>13.1f}" for i in idx))
 
     if a.segments:
         segs = [tuple(float(v) for v in s.split('-')) for s in a.segments.split(',') if s]
