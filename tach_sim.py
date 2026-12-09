@@ -36,6 +36,9 @@ pathmeas.py 量測 (.npz，用 tools/export_paths.py 的方法換成 48 kHz 核�
 回授中和的誤差 (只影響 fw，tach 不用參考麥)：--f-true 換一組 F 當真實的回授路徑，或 --f-error G,T 把 F̂ 乘上 G dB、
 延遲 T 微秒當真實的 F，fw 的參考就多出 (F - F̂) * y (逐點算，慢約 7 倍)。2026-11-26：100% 時連回授中和都拿掉，f0 也只少
 2.5 dB (W 會把漏回參考麥的部分一起學進去)，所以 F̂ 的誤差不是實驗室 f0 只降 9-11 dB (模擬 +22) 的原因。
+合成拍手 (--clap，2026-12-09)：在指定的時間把白雜訊乘 5 ms 衰減、長 60 ms 的突發聲加到 Err (--clap-ref 時參考麥也加)，
+帶通內開頭 15 ms 比沒有 ANC 時前 1 秒大 --clap-db (預設 22 dB，約 12/09 實驗室第一下拍手)。看發散保護之二會不會誤判、
+突發聲閘門關多久、拍手後各音調多久回來 (print_claps；和 --no-gate 比)。
 錄音換成板子單位：J17 的電壓除以 J17_FULL_SCALE_VPEAK。ANC 從第 --start 秒開始 (之前 y = 0、權重不動)。
 
 評估 (和韌體 repo 的 tools/anc_labtest.py 同樣的量法)：0.5 秒 Hann 窗、每 0.25 秒一段的功率譜；音調 = k f0 +/-6 Hz 內的
@@ -50,6 +53,7 @@ pathmeas.py 量測 (.npz，用 tools/export_paths.py 的方法換成 48 kHz 核�
     python tach_sim.py <錄音.npz> [--tau 0.005,0.02,0.1] [--table] [--segments 20-31,31-32.5,32.5-37,40-90] [--xlim 28-40]
     python tach_sim.py <錄音.npz> --s-delta "<有人>.npz,<沒人>.npz" --tag seated
     python tach_sim.py <錄音.npz> --boost 6:7:7 --tag lab6f0     (6 f0 調成實驗室的音量，見 --boost)
+    python tach_sim.py <錄音.npz> --start 3 --clap 20,30,45 --tag clap     (合成拍手，再加 --no-gate 比較)
   輸出：印出各段的表，並在錄音旁存 <錄音名>_sim[_tag].png (Err 的 f0、6 f0 與總量對時間；--xlim 另存放大的一張)
   與 <錄音名>_sim[_tag].txt (印出的內容)。
 """
@@ -106,6 +110,12 @@ PERT_COH_BLOCKS = 4         # 各階的相干：每個狀態切成 4 段鎖相
 PERT_NPERSEG = 2048         # 寬頻 (論文的式 7)：Welch 互頻譜一段 2048 點 (23.4 Hz)
 PERT_GAP_HZ = (440.0, 535.0)   # 音調之間的頻段：換地點後 Ŝ 相位差超過 90 度的地方 (11/17 在 447 Hz 發散)
 PERT_TONE_HW = 35.0         # 寬頻統計的「音調之間」= 離每個 k f0 超過這麼多 Hz
+# 合成拍手 (--clap，make_claps 與 print_claps，2026-12-09)：白雜訊乘指數衰減，像 12/09 實驗室的拍手
+CLAP_TAU_S, CLAP_LEN_S, CLAP_MEAS_S = 0.005, 0.06, 0.015   # 衰減的時間常數、長度、量準位用的開頭
+CLAP_SEED = 7
+CLAP_BEFORE = (-0.6, -0.1)                                   # print_claps：拍手前的基準時段 (秒，相對於拍手)
+CLAP_WIN = ((0.06, 0.16), (0.16, 0.26), (0.26, 0.36), (0.5, 0.6))   # 拍手後比較的時段 (拍手本身 60 ms 就結束)
+CLAP_ORDERS = (1, 6)
 
 RUNTIME_S = os.path.join(FIRMWARE_DIR, 'measurements', 'anc_paths', 'second_path.bin')
 HEADER_S = os.path.join(FIRMWARE_DIR, 'second_path.h')
@@ -1224,6 +1234,52 @@ def plot(fn, d, sims, fs, t_e, ph_e, f0_core, start_s, xlim=None, suffix='_sim')
     return png
 
 
+def make_claps(d, times, level_db, band, seed=CLAP_SEED):
+    """
+    --clap：在 times (秒) 各放一下合成拍手 = 白雜訊乘 CLAP_TAU_S 的指數衰減、長 CLAP_LEN_S (每一下的雜訊不同，seed 固定)。
+    每一下經參考帶通 (band) 後開頭 CLAP_MEAS_S 的 rms 比沒有 ANC 時 (d) 前 1 秒的帶通內 rms 大 level_db。
+    回傳要加到 Err 的訊號 (參考麥要聽到時，呼叫端另外乘上 --clap-ref 加到 x)。
+    """
+    rng = np.random.default_rng(seed)
+    n_c, n_m = int(round(CLAP_LEN_S * FW_FS)), int(round(CLAP_MEAS_S * FW_FS))
+    env = np.exp(-np.arange(n_c) / (CLAP_TAU_S * FW_FS))
+    db = band_filter(d, band)
+    out = np.zeros(len(d))
+    for t in times:
+        i = int(round(t * FW_FS))
+        burst = rng.standard_normal(n_c) * env
+        bb = band_filter(np.r_[burst, np.zeros(FW_FS // 10)], band)
+        ref = np.sqrt(np.mean(db[max(i - FW_FS, 0):i] ** 2))
+        out[i:i + n_c] += burst * ref * 10 ** (level_db / 20) / np.sqrt(np.mean(bb[:n_m] ** 2))
+    return out
+
+
+def print_claps(sims, d, phi, times):
+    """
+    --clap：每一下拍手前 (CLAP_BEFORE) 與拍手後 CLAP_WIN 各時段，CLAP_ORDERS 各階 ANC 關 (d) 對開 (e) 的 dB (階次鎖相：
+    乘 exp(-j k phi)、Hann 窗；正值 = 變小聲)。d 也含拍手，但拍手在 CLAP_LEN_S 內結束，之後的時段只剩風扇音。拍手後
+    比拍手前小 = 消得比較差 (閘門停住 W、W 學到拍手，或發散保護判定後 y = 0，這時是 0 附近)。0.1 秒的窗只看線，
+    ANC 開著時殘差本身就會起伏幾 dB。
+    """
+    def lock(e, t0, t1, k):
+        i0, i1 = int(round(t0 * FW_FS)), int(round(t1 * FW_FS))
+        w = np.hanning(i1 - i0)
+        return abs(np.sum(e[i0:i1] * w * np.exp(-1j * k * phi[i0:i1]))) / np.sum(w)
+
+    wins = (CLAP_BEFORE,) + CLAP_WIN
+    cols = [(k, a, b) for k in CLAP_ORDERS for a, b in wins]
+    print(f"\n  合成拍手 (--clap)：拍手前後各時段 (秒，相對於拍手) 各音調 ANC 關 - 開 (dB，正值 = 變小聲；"
+          f"階次鎖相；拍手前 = {CLAP_BEFORE[0]:+g} 到 {CLAP_BEFORE[1]:+g} 秒)")
+    print(f"    {'拍手(秒)':>8} {'':>13}"
+          + ''.join(f"{('f0' if k == 1 else f'{k} f0') + (' 拍手前' if (a, b) == CLAP_BEFORE else f' {a:g}-{b:g}'):>16}"
+                    for k, a, b in cols))
+    for t in times:
+        for name, e in sims.items():
+            vals = [20 * np.log10((lock(d, t + a, t + b, k) + 1e-30) / (lock(e, t + a, t + b, k) + 1e-30))
+                    for k, a, b in cols]
+            print(f"    {t:8.2f} {name:>13}" + ''.join(f"{v:16.1f}" for v in vals))
+
+
 class Tee(io.TextIOBase):
     def __init__(self, *streams):
         self.streams = streams
@@ -1301,6 +1357,14 @@ def main():
     ap.add_argument('--perturb-every', type=float, default=4.0, help='每次擾動相隔的秒數，預設 4')
     ap.add_argument('--perturb-avg', type=float, default=0.0,
                     help='擾動時停住的 W 改用停住前這麼多秒的平均 (秒)；預設 0 = 當下的 W (見 run_fw)')
+    ap.add_argument('--clap', default=None,
+                    help='在這些時間 (錄音的秒數，逗號分隔) 的 Err 加上合成拍手 (make_claps)，例如 20,30,45；'
+                         '看發散保護之二會不會誤判、閘門關多久、音調多久回來 (和 --no-gate 比)')
+    ap.add_argument('--clap-db', type=float, default=22.0,
+                    help='拍手經參考帶通後開頭 15 ms 的 rms 比沒有 ANC 時前 1 秒的帶通內 Err 大幾 dB；預設 22 '
+                         '(約 12/09 實驗室第一下拍手：比 ANC 開著的 Err 大 28 dB)')
+    ap.add_argument('--clap-ref', type=float, default=None,
+                    help='參考麥也聽到同一個拍手，比 Err 上的大/小幾 dB (同一個波形，不另加延遲)；預設參考麥聽不到')
     a = ap.parse_args()
     if a.ospm and (a.f_true or a.f_error):
         ap.error('--ospm 不能和 --f-true / --f-error 一起用 (線上 Ŝ 假設回授中和完全)')
@@ -1365,6 +1429,21 @@ def main():
             d = d + (10 ** (be / 20) - 1) * signal.sosfiltfilt(sos, d)
             x = x + (10 ** (br / 20) - 1) * signal.sosfiltfilt(sos, x)
             boost_txt.append(f"{k} f0 ({k * f0_med:.0f} Hz +/-15) Err {be:+g} dB、Ref {br:+g} dB")
+    claps, clap_txt = [], ''
+    if a.clap:
+        claps = [float(v) for v in a.clap.split(',') if v]
+        lo, hi = a.start - CLAP_BEFORE[0], N / FW_FS - CLAP_WIN[-1][1]
+        bad = [t for t in claps if not lo <= t <= hi]
+        if bad:
+            ap.error(f'--clap {bad}：要在 {lo:g}-{hi:.1f} 秒之間 (ANC 開始後 {-CLAP_BEFORE[0]:g} 秒起，'
+                     f'錄音結束前 {CLAP_WIN[-1][1]:g} 秒)')
+        cl = make_claps(d, claps, a.clap_db, fw_band)
+        d = d + cl
+        if a.clap_ref is not None:
+            x = x + cl * 10 ** (a.clap_ref / 20)
+        clap_txt = (f"  合成拍手 (--clap)：{a.clap} 秒，各 {1000 * CLAP_LEN_S:g} ms (白雜訊乘 {1000 * CLAP_TAU_S:g} ms "
+                    f"衰減)，帶通內開頭 {1000 * CLAP_MEAS_S:g} ms 比沒有 ANC 時前 1 秒大 {a.clap_db:g} dB；參考麥"
+                    + (f"也聽到 ({a.clap_ref:+g} dB)" if a.clap_ref is not None else "聽不到"))
     orders = [k for k in range(1, int(tach_band[1] / (0.98 * f0.min())) + 2)]   # 轉速變動時各階進出頻帶由 act 決定
     if a.orders:
         orders = [int(k) for k in a.orders.split(',')]
@@ -1376,6 +1455,8 @@ def main():
     print(f"  Ŝ：{os.path.relpath(s_hat_fn, os.path.dirname(os.path.abspath(__file__)))} ({note})；S：{note_true}")
     if boost_txt:
         print("  錄音放大 (上面的寬頻準位已含)：" + '；'.join(boost_txt))
+    if clap_txt:
+        print(clap_txt)
     if not np.array_equal(s_true, s_hat):
         # 兩種做法都用 Ŝ 算梯度：某個頻率 S 與 Ŝ 差超過 90 度，那裡的調整方向就是錯的
         Hs, fgs, _ = s_response(s_hat)
@@ -1519,6 +1600,8 @@ def main():
               f"{100 * st['capped']:.2f}%，模擬 {st['sec']:.0f} 秒{extra}")
     if pert:
         print_perturb(*pert)
+    if claps:
+        print_claps(sims, d, phi, claps)
     trk_names = [n for n in stats if 'track' in stats[n]]
     if trk_names:
         marks = [0.0, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 40.0]
