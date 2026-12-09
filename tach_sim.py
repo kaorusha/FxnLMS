@@ -11,6 +11,9 @@ tach 參考與參考麥 FxNLMS 的 ANC 離線模擬
   fw 線上 Ŝ (--ospm，run_fw_ospm)：同樣的韌體 FxNLMS，喇叭另外送出帶通的白雜訊 (探測雜訊)，Ŝ 用 NLMS 從探測雜訊學
          到 Err 的路徑 (Eriksson 的做法)，x' 用當下的 Ŝ 逐點算；probe:<dBFS> 探測的 rms 固定，scaled:<dB> 探測在 Err 上
          維持在帶通內殘差的 <dB>。給 Ŝ 是別的地方或很久以前量的 (--s-hat、--s-hat-gain) 時，看能不能自己修正。
+  fw 擾動法 (--perturb，run_fw 的 perturb、perturb_estimate)：同樣的韌體 FxNLMS，在排定的時間把 W 停住，先送出 W * u、
+         再送出 beta W * u，各 T 秒 (PI-CFG 的做法，report repo 對照表第 66 列)，用兩個狀態的 Err/Ref 與 y/Ref 解出 S：
+         各階用 tach 鎖相，寬頻用 Welch 互頻譜 (論文的式 7)。喇叭不另外出聲。目前只比較估計的 S 對真實 S，不回頭改 Ŝ。
   tach   窄頻 FxLMS：每一階 k 一個複數權重 w_k，y = Re(sum w_k exp(j k phi))。phi 是由 tach 上升緣因果外插的轉子角度
          (只用已經發生的上升緣，以最近 8 圈的平均轉速外插)。濾波參考用 Ŝ 在 k f0 的複數響應，步長依 |Ŝ(k f0)|^2 正規化
          (加一個底，s_response)，每一階都以時間常數 tau 收斂 (--tau，可給多個值比較)；再依轉速把整組步長縮小到等效迴路
@@ -92,6 +95,13 @@ OSPM_PROBE_DB = (-70.0, -15.0)   # scaled：探測 rms 的上下限 (dBFS)
 OSPM_TRACK_S = 0.1          # 每 0.1 秒記一次 Ŝ 對真實 S 的誤差
 OSPM_NFFT = 8192
 OSPM_NOTCH_R = 0.995         # 陷波器的極點半徑：-3 dB 寬約 (1 - r) fs / pi = 76 Hz，tach 外插的 f0 差 +/-0.5 Hz 時 6 f0 也蓋得住
+# 擾動法辨識 S (PI-CFG，run_fw 的 perturb 與 perturb_estimate)
+PERT_SETTLE_S = 0.02        # 每個狀態開頭不算的時間：y 剛變，Err 還在過渡
+PERT_COH_BLOCKS = 4         # 各階的相干：每個狀態切成 4 段鎖相
+
+PERT_NPERSEG = 2048         # 寬頻 (論文的式 7)：Welch 互頻譜一段 2048 點 (23.4 Hz)
+PERT_GAP_HZ = (440.0, 535.0)   # 音調之間的頻段：換地點後 Ŝ 相位差超過 90 度的地方 (11/17 在 447 Hz 發散)
+PERT_TONE_HW = 35.0         # 寬頻統計的「音調之間」= 離每個 k f0 超過這麼多 Hz
 
 RUNTIME_S = os.path.join(FIRMWARE_DIR, 'measurements', 'anc_paths', 'second_path.bin')
 HEADER_S = os.path.join(FIRMWARE_DIR, 'second_path.h')
@@ -289,11 +299,18 @@ class FwGuards:
 
 def run_fw(x, d, s_hat, s_true, start_n, band=FW_REF_BAND, mu=FW_MU, taps=FW_W_TAPS, leak=FW_LEAK,
            eps=FW_EPSILON, limit=FW_OUTPUT_LIMIT, rescale=True, power='iir', leak_interval=FW_LEAK_INTERVAL,
-           f_delta=None, update_band=FW_UPDATE_BAND, guard=True):
+           f_delta=None, update_band=FW_UPDATE_BAND, guard=True, perturb=None, perturb_avg=0.0):
     """
     韌體的 FxNLMS (anc_fxnlms.c 的 ANC_Process_Block)，每個核心取樣的順序相同：y = W * u (u 含這一點) -> 限幅 / 防飽和
     -> e = d + S * y -> 發散保護 -> W -= mu e x' / (taps * Px' + eps)。power='window' 改用最後 taps 點 x'^2 的和
     (FxNLMS.run_fxnlms 的算法，比對用)。
+
+    perturb (擾動法 PI-CFG，arXiv 2611.38537，report repo 對照表第 66 列)：[(n0, n_obs, beta), ...]。從第 n0 點起 W 停住
+    (不更新、不漏洩) 2 n_obs 點：前 n_obs 點照常送出 y (狀態 A)，後 n_obs 點送出 beta y (狀態 B)，之後照常更新。
+    發散保護照常判定；停住期間 |y| 超過限幅時截斷 (防飽和會改 W)。S 由 perturb_estimate 事後解。
+    perturb_avg (秒)：> 0 時停住的不是當下的 W，而是停住前這麼久 W 的平均 (每 FW_LEAK_INTERVAL 點取一次)，擾動結束後
+    也從這個平均繼續。2026-12-09：mu 0.01 時各個音的權重約 10 ms 就跟著殘差變 (步長對 x' 總功率正規化，x' 的功率集中在
+    音)，當下的 W 只是快照，停住 20 ms 內 f0 少降約 5 dB、6 f0 約 6 dB，兩個狀態間 H 不是定值。
 
     update_band (韌體 ANC_UPDATE_BAND，2026-12-03 起)：更新用的 e 與 x' 先過同一個參考帶通，Px' 也用帶通後的 x'，
     W 學不到帶通外的頻率；False = 之前的韌體 (e 不濾波)。guard：韌體的三項發散保護 (FwGuards)，判定後 y 淡出、W 停住，
@@ -313,8 +330,22 @@ def run_fw(x, d, s_hat, s_true, start_n, band=FW_REF_BAND, mu=FW_MU, taps=FW_W_T
     eb_pre = eband.prime(d[:start_n]) if eband is not None else np.zeros(0)   # ANC 開始前 y = 0，e = d
     gd = FwGuards(eb_pre) if guard else None
     if f_delta is not None:
+        if perturb:
+            raise ValueError('perturb 不支援回授中和有誤差 (f_delta)')
         return _run_fw_feedback(d, s_hat, s_true, start_n, band, u, xf, f_delta, mu, L, leak, eps, limit, rescale,
                                 leak_interval, update_band, eband, gd)
+    frz = scl = acc = None
+    if perturb:                             # 停住 W 的取樣與 y 的倍數
+        frz, scl = np.zeros(N, dtype=bool), np.ones(N)
+        for n0, nob, beta in perturb:
+            frz[n0:n0 + 2 * nob] = True
+            scl[n0 + nob:n0 + 2 * nob] = beta
+        if perturb_avg > 0:                 # 停住前 perturb_avg 秒累加 W，停住的第一點換成平均
+            acc, n_avg = np.zeros(N, dtype=bool), int(round(perturb_avg * FW_FS))
+            for n0, _, _ in perturb:
+                acc[max(n0 - n_avg, start_n):n0] = True
+            starts = {n0 for n0, _, _ in perturb}
+            wsum, wcnt = np.zeros(taps), 0
     if update_band:
         xf = band_filter(xf, band)          # x' 再過同一個帶通 (韌體每個取樣都跑，等待期間也是)
     if power == 'iir':
@@ -336,12 +367,24 @@ def run_fw(x, d, s_hat, s_true, start_n, band=FW_REF_BAND, mu=FW_MU, taps=FW_W_T
         if trip is not None and og <= 0.0:  # 判定後淡出完：y = 0，W 停住
             e[n] = d[n] + sr @ yp[n:n + Ls]
             continue
+        if acc is not None:
+            if acc[n] and n % leak_interval == 0:
+                daxpy(w, wsum, a=lacc)
+                wcnt += 1
+            elif n in starts and wcnt:
+                w[:] = wsum / wcnt
+                lacc, lc = 1.0, 0
+                wsum[:] = 0.0
+                wcnt = 0
         yn = w @ up[n:n + L]
+        fr = frz is not None and frz[n]
+        if fr:
+            yn *= scl[n]
         ay = abs(yn)
         clipped = False
         if ay > limit:
             n_cap += 1
-            if rescale and trip is None:    # 防飽和：W 乘上 限幅 / |y|，連同累積的漏洩一起套用 (只在 W 更新時)
+            if rescale and trip is None and not fr:   # 防飽和：W 乘上 限幅 / |y|，連同累積的漏洩一起套用 (只在 W 更新時)
                 g = limit / ay
                 w *= lacc * g
                 lacc, lc = 1.0, 0
@@ -365,8 +408,8 @@ def run_fw(x, d, s_hat, s_true, start_n, band=FW_REF_BAND, mu=FW_MU, taps=FW_W_T
         if (gd is not None and trip is None and (n - start_n) % FW_TRIP_W2_EVERY == 0
                 and gd.step_w2(float(w @ w) * lacc * lacc)):
             trip = (gd.reason, (n - start_n) / FW_FS)
-        if trip is not None:
-            continue                        # W 從判定的這個取樣起停住
+        if trip is not None or fr:
+            continue                        # W 從判定的這個取樣起停住 (擾動期間也停住)
         daxpy(xfp[n:n + L], w, a=-gain[n] * eu)
         lacc *= lk
         lc += 1
@@ -649,6 +692,120 @@ def run_fw_ospm(x, d, s_hat, s_true, start_n, mode, level_db, band=FW_REF_BAND, 
     return e, ysent, {'capped': n_cap / max(N - start_n, 1), 'trip': trip,
                       'probe_rms': float(np.sqrt(np.mean(tail ** 2))),
                       'track': {k: np.array(v) for k, v in trk.items()}}
+
+
+def perturb_estimate(u, y, e, d, phi, f0, events, orders, s_true, s_hat, band, e_ref=None):
+    """
+    擾動法 (PI-CFG) 的 S 辨識，用 run_fw(perturb=events) 的訊號事後算。W 停住時 Err 對參考 u 的轉移是 H = E/U = P + S G，
+    G = Y/U (實際送出的 y 對 u)；狀態 A (W) 與 B (beta W) 各估一次，S = (H_A - H_B) / (G_A - G_B)。論文寫成 W_opt 的
+    形式；這裡直接用送出的 y，不需要 W 的頻率響應，截斷也算進去 (e = d + S * y 的符號)。每個狀態開頭 PERT_SETTLE_S 不算。
+      各階：u、y、e、d 乘上 exp(-j k phi) (tach 的轉子角度) 與整個狀態長的 Hann 窗後加總 (頻寬約 +/-2/T)，H = E/U、
+            G = Y/U；和真實 S、Ŝ 在 k f0 (這次擾動期間 f0 的中位數) 比較。降噪 = 同樣鎖相的 d 對 e 功率比 (dB)；
+            給 e_ref (同一段錄音、沒有擾動的 fw) 時另算它在同兩段的降噪 (red_ref)，兩者的差就是 W 停住的代價。
+            相干 = 狀態切成 PERT_COH_BLOCKS 段各自鎖相，|sum E U*|^2 / (sum |E|^2 sum |U|^2)。2026-12-09：原本每 20 ms 一段
+            (+/-25 Hz) 的 H1 在合成的 d = P * x 也解不準：W 只在音的那一點消得深，+/-25 Hz 內 H 變化很大，兩個狀態的
+            頻譜權重不同，P 的部分就消不掉。
+      寬頻：論文的式 (7)，每個狀態用 Welch 互頻譜 (PERT_NPERSEG 點、Hann、一半重疊) 解每個頻點的 S，統計 PERT_GAP_HZ
+            與帶通內音調之間 (離每個 k f0 超過 PERT_TONE_HW) 的頻點。
+
+    Returns:
+        list: 每次擾動一個 dict (n0、obs 秒、beta、f0、orders {k: est、hat (對真實 S 的複數比)、coh、red (A, B)}、bb)
+    """
+    ns = int(PERT_SETTLE_S * FW_FS)
+    NF = 1 << 17
+    fg = np.arange(NF // 2 + 1) * FW_FS / NF
+    Ht, Hh = np.fft.rfft(s_true, NF), np.fft.rfft(s_hat, NF)
+    fb = np.fft.rfftfreq(PERT_NPERSEG, 1 / FW_FS)
+    Tb, Hb = interp_c(fb, fg, Ht), interp_c(fb, fg, Hh)
+    inb = np.zeros(len(fb), dtype=bool)
+    for b in ((band,) if np.isscalar(band[0]) else band):
+        inb |= (fb >= b[0]) & (fb <= b[1])
+    kw = dict(fs=FW_FS, nperseg=PERT_NPERSEG, noverlap=PERT_NPERSEG // 2)
+    out = []
+    for n0, nob, beta in events:
+        wins = ((n0 + ns, n0 + nob), (n0 + nob + ns, n0 + 2 * nob))
+        fm = float(np.median(f0[n0:n0 + 2 * nob]))
+        r = {'n0': n0, 'obs': nob / FW_FS, 'beta': beta, 'f0': fm, 'orders': {}, 'bb': {}}
+        for k in orders:
+            st = []
+            for a_, b_ in wins:
+                nb = (b_ - a_) // PERT_COH_BLOCKS
+                m = nb * PERT_COH_BLOCKS
+                z = np.exp(-1j * k * phi[a_:a_ + m])
+                hw = np.hanning(m) * z
+                U, Y, E, D = (s[a_:a_ + m] @ hw for s in (u, y, e, d))
+                Ub, Eb = ((s[a_:a_ + m] * z).reshape(-1, nb).mean(axis=1) for s in (u, e))
+                coh = abs(np.sum(Eb * np.conj(Ub))) ** 2 / (np.sum(np.abs(Ub) ** 2) * np.sum(np.abs(Eb) ** 2))
+                rr = 20 * np.log10(abs(D) / abs(e_ref[a_:a_ + m] @ hw)) if e_ref is not None else np.nan
+                st.append((E / U, Y / U, coh, 20 * np.log10(abs(D) / abs(E)), rr))
+            (hA, gA, cA, rA, qA), (hB, gB, cB, rB, qB) = st
+            s_t = interp_c(k * fm, fg, Ht)
+            r['orders'][k] = {'est': (hA - hB) / (gA - gB) / s_t, 'hat': interp_c(k * fm, fg, Hh) / s_t,
+                              'coh': min(cA, cB), 'red': (rA, rB), 'red_ref': (qA, qB)}
+        st = []
+        for a_, b_ in wins:
+            _, puu = signal.welch(u[a_:b_], **kw)
+            _, pee = signal.welch(e[a_:b_], **kw)
+            _, pue = signal.csd(u[a_:b_], e[a_:b_], **kw)     # scipy：csd(x, y) = conj(X) Y，所以 H = Pxy / Pxx
+            _, puy = signal.csd(u[a_:b_], y[a_:b_], **kw)
+            st.append((pue / puu, puy / puu, np.abs(pue) ** 2 / (puu * pee)))
+        (hA, gA, cA), (hB, gB, cB) = st
+        sb = (hA - hB) / (gA - gB)
+        tone = np.zeros(len(fb), dtype=bool)
+        for k in range(1, int(fb[-1] / fm) + 1):
+            tone |= np.abs(fb - k * fm) <= PERT_TONE_HW
+        coh = np.minimum(cA, cB)
+        for name, sel in (('gap', inb & ~tone & (fb >= PERT_GAP_HZ[0]) & (fb <= PERT_GAP_HZ[1])),
+                          ('between', inb & ~tone)):
+            pe = np.degrees(np.abs(np.angle(sb[sel] / Tb[sel])))
+            ph = np.degrees(np.abs(np.angle(Hb[sel] / Tb[sel])))
+            r['bb'][name] = {'n': int(sel.sum()), 'ph': float(np.median(pe)), 'over': 100 * float(np.mean(pe > 90)),
+                             'db': float(np.median(np.abs(20 * np.log10(np.abs(sb[sel] / Tb[sel]))))),
+                             'hat_ph': float(np.median(ph)), 'hat_over': 100 * float(np.mean(ph > 90)),
+                             'coh': float(np.median(coh[sel]))}
+        out.append(r)
+    return out
+
+
+def print_perturb(res, trip):
+    """perturb_estimate 的結果印成四張表：各階 S 的誤差、相干、降噪 (狀態 A / B)、寬頻"""
+    ks = list(res[0]['orders'])
+
+    def c_db_deg(c):
+        return f"{20 * np.log10(abs(c)):>+7.1f}/{np.degrees(np.angle(c)):<+5.0f}"
+
+    def head(title):
+        print(f"    {title}")
+        print("       beta     T  開始(秒)" + ''.join(f"{f'{k} f0':>13}" for k in ks))
+
+    def rows(fmt):
+        for r in res:
+            print(f"      {r['beta']:5.3f} {r['obs']:5.2f} {r['n0'] / FW_FS:9.1f}"
+                  + ''.join(fmt(r['orders'][k]) for k in ks))
+
+    print(f"\n  擾動法辨識 S (PI-CFG；fw perturb：W 停住，狀態 A 送出 W * u、狀態 B 送出 beta W * u，各 T 秒，"
+          f"各狀態前 {1000 * PERT_SETTLE_S:g} ms 不算；S = (H_A - H_B) / (G_A - G_B)，H = E/U、G = Y/U)"
+          + ('' if trip is None else f"；發散保護判定：{FwGuards.NAMES[trip[0]]}，ANC 開始後 {trip[1]:.2f} 秒"))
+    head(f"各階：估計的 S 對真實 S (dB/度，0/0 = 完全準)；f0 {res[0]['f0']:.1f} Hz")
+    print("      給的 Ŝ 對真實 S      " + ''.join(c_db_deg(res[0]['orders'][k]['hat']) for k in ks))
+    rows(lambda o: c_db_deg(o['est']))
+    head(f"各階的相干 (參考 u 對 Err，每個狀態切 {PERT_COH_BLOCKS} 段；狀態 A、B 中較小的)")
+    rows(lambda o: f"{o['coh']:>13.3f}")
+    head("各階 ANC 關 - 開 (dB，正值 = 變小聲，同樣的鎖相)：狀態 A / 狀態 B")
+    rows(lambda o: f"{o['red'][0]:>+7.1f}/{o['red'][1]:<+5.1f}")
+    if np.isfinite(res[0]['orders'][ks[0]]['red_ref'][0]):
+        head("同兩段時間沒有擾動的 fw (W 一直更新)：狀態 A / 狀態 B 的時段；和上表的差 = W 停住 (與乘上 beta) 的代價")
+        rows(lambda o: f"{o['red_ref'][0]:>+7.1f}/{o['red_ref'][1]:<+5.1f}")
+    g0, g1 = PERT_GAP_HZ
+    print(f"    寬頻 (論文的式 7，{PERT_NPERSEG} 點 = {FW_FS / PERT_NPERSEG:.1f} Hz 一格；離 k f0 超過 {PERT_TONE_HW:g} Hz "
+          f"的頻點)：相位誤差的中位數 (度)、超過 90 度的比例、|dB 誤差| 的中位數、相干的中位數")
+    for name, label in (('gap', f'{g0:g}-{g1:g} Hz'), ('between', '帶通內音調之間')):
+        b = res[0]['bb'][name]
+        print(f"      {label} ({b['n']} 格)；給的 Ŝ：相位誤差中位數 {b['hat_ph']:.0f} 度、超過 90 度 {b['hat_over']:.0f}%")
+        for r in res:
+            b = r['bb'][name]
+            print(f"      {r['beta']:5.3f} {r['obs']:5.2f} {r['n0'] / FW_FS:9.1f}    相位 {b['ph']:5.0f} 度、"
+                  f"超過 90 度 {b['over']:3.0f}%、|dB| {b['db']:5.1f}、相干 {b['coh']:.2f}")
 
 
 def s_response(s_hat, floor_db=FLOOR_DB, floor_hz=FLOOR_HZ, band=None):
@@ -1082,9 +1239,20 @@ def main():
                          'scaled:<dB> = 探測在 Err 上維持在帶通內殘差的 <dB>；例如 probe:-30,scaled:-10')
     ap.add_argument('--ospm-mu', type=float, default=OSPM_MU, help=f'線上 Ŝ 的 NLMS 步長，預設 {OSPM_MU:g}')
     ap.add_argument('--no-tach', action='store_true', help='不跑 tach (只比較韌體的做法)')
+    ap.add_argument('--perturb', default=None,
+                    help='另跑韌體 FxNLMS 加擾動法辨識 S (PI-CFG，fw perturb)：W 停住，送出 W * u 再送出 beta W * u，各 T 秒，'
+                         '事後解 S、不改 Ŝ。給 beta，逗號分隔，例如 0.75,0.875,0.95')
+    ap.add_argument('--perturb-obs', default='0.25',
+                    help='擾動法每個狀態的秒數 T，逗號分隔，和 --perturb 的每個 beta 組合；預設 0.25 (論文的 T_obs)')
+    ap.add_argument('--perturb-at', type=float, default=10.0, help='第一次擾動的時間 (錄音的秒數)，預設 10')
+    ap.add_argument('--perturb-every', type=float, default=4.0, help='每次擾動相隔的秒數，預設 4')
+    ap.add_argument('--perturb-avg', type=float, default=0.0,
+                    help='擾動時停住的 W 改用停住前這麼多秒的平均 (秒)；預設 0 = 當下的 W (見 run_fw)')
     a = ap.parse_args()
     if a.ospm and (a.f_true or a.f_error):
         ap.error('--ospm 不能和 --f-true / --f-error 一起用 (線上 Ŝ 假設回授中和完全)')
+    if a.perturb and (a.f_true or a.f_error):
+        ap.error('--perturb 不能和 --f-true / --f-error 一起用')
 
     suffix = '_sim' + (f'_{a.tag}' if a.tag else '')
     out_txt = os.path.splitext(a.file)[0] + suffix + '.txt'
@@ -1229,6 +1397,31 @@ def main():
                                    update_band=not a.no_update_band, guard=not a.no_fw_guard, ospm_mu=a.ospm_mu,
                                    track_f=(f0_med, 6 * f0_med), notch_f0=f0_notch if notch else None)
             sims[name], stats[name] = e, dict(st, y=y, sec=time.time() - t0)
+    pert = None
+    if a.perturb:
+        betas = [float(v) for v in a.perturb.split(',') if v]
+        obs = [float(v) for v in a.perturb_obs.split(',') if v]
+        if min(obs) - PERT_SETTLE_S < PERT_NPERSEG / FW_FS:
+            ap.error(f'--perturb-obs 至少要 {PERT_SETTLE_S + PERT_NPERSEG / FW_FS:.3f} 秒 (寬頻的一段 + 開頭不算的時間)')
+        if 2 * max(obs) + a.perturb_avg >= a.perturb_every:
+            ap.error('--perturb-every 要大於 2 倍的 --perturb-obs 加 --perturb-avg')
+        ev = [(int(round((a.perturb_at + i * a.perturb_every) * FW_FS)), int(round(T * FW_FS)), b)
+              for i, (T, b) in enumerate((T, b) for T in obs for b in betas)]
+        if ev[0][0] <= start_n or ev[-1][0] + 2 * ev[-1][1] > N:
+            ap.error(f'擾動排在 {ev[0][0] / FW_FS:g}-{(ev[-1][0] + 2 * ev[-1][1]) / FW_FS:g} 秒，要在 ANC 開始後、'
+                     f'錄音結束 ({N / FW_FS:.1f} 秒) 前')
+        print(f"  擾動法：beta {a.perturb}、T {a.perturb_obs} 秒的每個組合，從 {a.perturb_at:g} 秒起每 "
+              f"{a.perturb_every:g} 秒一次 (共 {len(ev)} 次)；停住的 W = "
+              + (f"停住前 {a.perturb_avg:g} 秒的平均" if a.perturb_avg > 0 else "當下的 W"))
+        t0 = time.time()
+        e, y, st = run_fw(x, d, s_hat, s_true, start_n, band=fw_band, mu=a.fw_mu,
+                          update_band=not a.no_update_band, guard=not a.no_fw_guard, perturb=ev,
+                          perturb_avg=a.perturb_avg)
+        sims['fw perturb'], stats['fw perturb'] = e, dict(st, y=y, sec=time.time() - t0)
+        hi = max(b[1] for b in fw_band)
+        ks = [k for k in range(1, int(hi / f0_med) + 1) if any(b[0] <= k * f0_med <= b[1] for b in fw_band)]
+        pert = (perturb_estimate(band_filter(x, fw_band), y, e, d, phi, f0, ev, ks, s_true, s_hat, fw_band,
+                                 e_ref=sims.get('fw')), st['trip'])
     for tau in taus:
         t0 = time.time()
         name = f'tach {1000 * tau:g}ms'
@@ -1264,6 +1457,8 @@ def main():
             extra += f"；最後 20 秒的探測雜訊 rms {20 * np.log10(st['probe_rms'] + 1e-30):.1f} dBFS (y 含探測)"
         print(f"    {name:>11}: y rms {np.sqrt(np.mean(ys ** 2)):.3f}、峰值 {np.max(np.abs(ys)):.3f}，到限幅的取樣 "
               f"{100 * st['capped']:.2f}%，模擬 {st['sec']:.0f} 秒{extra}")
+    if pert:
+        print_perturb(*pert)
     trk_names = [n for n in stats if 'track' in stats[n]]
     if trk_names:
         marks = [0.0, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 40.0]
