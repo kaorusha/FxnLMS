@@ -232,7 +232,9 @@ class FwGuards:
             要有約 1.4 秒以上 (韌體等 15 秒；--start 預設 1 秒時之二不判定)。
       之三：送出的 y 經 FW_TRIP_LOW_HZ 的 4 階 Butterworth 低通，均方 (FW_TRIP_TAU 平均) 超過 FW_TRIP_LOW_DBFS。
       之四：W 的總能量 sum w^2 超過 FW_TRIP_W2 (2026-12-07)；呼叫端每 FW_TRIP_W2_EVERY 點用 step_w2 查一次。
-    判定後由呼叫端把 y 在 FW_TRIP_FADE_S 內淡出到 0、W 停住 (韌體之後一直靜音，直到按 SW3)。
+    判定後由呼叫端把 y 在 FW_TRIP_FADE_S 內淡出到 0、W 停住，之後一直靜音到模擬結束。韌體 (2026-12-08 起) 則在靜音
+    ANC_AUTO_RESTART_S (5 秒) 後自動從 W = 0 重新開始，連續最多 ANC_AUTO_RESTART_MAX (3) 次，之後才等 SW3；
+    這個自動重來模擬沒有做。
     """
     NAMES = {'clip': '之一 截斷', 'err': '之二 帶通內 Err', 'low': '之三 低頻的 y', 'w2': '之四 W 總能量'}
 
