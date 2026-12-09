@@ -7,7 +7,9 @@ tach 參考與參考麥 FxNLMS 的 ANC 離線模擬
   fw     韌體的 FxNLMS (anc_fxnlms.c)：參考麥 -> 400-4000 Hz 帶通 -> W (2048 階)，mu 0.01 (FxNLMS.FW_MU)，x' 功率 IIR
          平滑 (0.999)，漏洩每 16 點套用一次，輸出限幅 0.9 加防飽和 (ANC_RESCALE)。W 的更新只看參考帶通內：e 與 x' 先過
          同一個帶通 (ANC_UPDATE_BAND，2026-12-03；--no-update-band 用之前的做法)。四項發散保護 (FwGuards；--no-fw-guard
-         關)：判定後 y 淡出、W 停住，表上印出原因與時間。回授中和假設完全 (F̂ = F)，參考就是錄音的 Ref。
+         關)：判定後 y 淡出、W 停住，表上印出原因與時間。突發聲閘門 (ANC_GATE，2026-12-09；--no-gate 關)：帶通內
+         Err 的 5 ms 平均比之二的 1 秒平均大 12 dB 時，之二不算這些取樣、W 不更新，表上印出關了幾次、多久。
+         回授中和假設完全 (F̂ = F)，參考就是錄音的 Ref。
   fw 線上 Ŝ (--ospm，run_fw_ospm)：同樣的韌體 FxNLMS，喇叭另外送出帶通的白雜訊 (探測雜訊)，Ŝ 用 NLMS 從探測雜訊學
          到 Err 的路徑 (Eriksson 的做法)，x' 用當下的 Ŝ 逐點算；probe:<dBFS> 探測的 rms 固定，scaled:<dB> 探測在 Err 上
          維持在帶通內殘差的 <dB>。給 Ŝ 是別的地方或很久以前量的 (--s-hat、--s-hat-gain) 時，看能不能自己修正。
@@ -84,6 +86,8 @@ FW_TRIP_ERR_DB, FW_TRIP_ERR_TAU, FW_TRIP_ERR_REF_TAU = 2.0, 1.0, 2.0   # ANC_TRI
 FW_TRIP_LOW_HZ, FW_TRIP_LOW_DBFS = 200.0, -30.0                       # ANC_TRIP_LOW_*：之三 (2026-12-03)
 FW_TRIP_W2, FW_TRIP_W2_EVERY = 10000.0, 16   # ANC_TRIP_W2：之四，W 的總能量 sum w^2 (2026-12-07)，韌體每 16 點算完一次
 FW_TRIP_FADE_S = 0.005      # ANC_TRIP_FADE_MS
+# 突發聲閘門 (ANC_GATE_*，韌體 f0747e9，2026-12-09)：門檻、快平均的時間常數、回到門檻下後再關多久、最多連續關多久
+FW_GATE_DB, FW_GATE_FAST_TAU, FW_GATE_HOLD_S, FW_GATE_MAX_S = 12.0, 0.005, 0.1, 0.5
 # 線上 Ŝ (run_fw_ospm)
 OSPM_MU = 0.01              # Ŝ 的 NLMS 步長 (對探測雜訊的功率正規化)
 OSPM_PWR_TAU = 0.05         # 探測雜訊功率的平滑 (秒)，給 NLMS 正規化
@@ -245,6 +249,10 @@ class FwGuards:
     判定後由呼叫端把 y 在 FW_TRIP_FADE_S 內淡出到 0、W 停住，之後一直靜音到模擬結束。韌體 (2026-12-08 起) 則在靜音
     ANC_AUTO_RESTART_S (5 秒) 後自動從 W = 0 重新開始，連續最多 ANC_AUTO_RESTART_MAX (3) 次，之後才等 SW3；
     這個自動重來模擬沒有做。
+    突發聲閘門 (gate，韌體 ANC_GATE 與 ANC_GATE_W，2026-12-09)：e_band^2 另以 FW_GATE_FAST_TAU 平均 (每個取樣都跑，
+    ANC 開始前也是)，比之二的平均大 FW_GATE_DB 時關上，回到門檻下之後再關 FW_GATE_HOLD_S；關著時之二的平均不算這個
+    取樣，step 之後 self.gated 為 True，呼叫端這個取樣不更新 W (也不累積漏洩)。連續關到 FW_GATE_MAX_S 就放開，
+    等快平均回到門檻下才重新啟用。gate_stats() = (關了幾次、一共幾 ms、最長一次幾 ms)。
     """
     NAMES = {'clip': '之一 截斷', 'err': '之二 帶通內 Err', 'low': '之三 低頻的 y', 'w2': '之四 W 總能量'}
 
@@ -255,12 +263,27 @@ class FwGuards:
             return self.reason
         return None
 
-    def __init__(self, e_band_pre):
+    def gate_stats(self):
+        """突發聲閘門 (關了幾次、一共幾 ms、最長一次幾 ms、每次關上是 ANC 開始後幾秒)；沒開閘門時 None"""
+        if not self.gate:
+            return None
+        return self.gate_events, 1000.0 * self.gate_n / FW_FS, 1000.0 * self.gate_max / FW_FS, list(self.gate_t)
+
+    def __init__(self, e_band_pre, gate=True):
         self.a = 1.0 / (FW_TRIP_TAU * FW_FS)
         self.a_on = 1.0 / (FW_TRIP_ERR_TAU * FW_FS)
         a_ref = 1.0 / (FW_TRIP_ERR_REF_TAU * FW_FS)
         e2 = np.asarray(e_band_pre, dtype=np.float64) ** 2
         self.ref = float(signal.lfilter([a_ref], [1, -(1 - a_ref)], e2)[-1]) if e2.size else 0.0
+        self.gate = gate
+        self.a_fast = 1.0 / (FW_GATE_FAST_TAU * FW_FS)
+        self.fast = float(signal.lfilter([self.a_fast], [1, -(1 - self.a_fast)], e2)[-1]) if e2.size else 0.0
+        self.gate_lim = 10 ** (FW_GATE_DB / 10)
+        self.hold_n, self.max_n = int(round(FW_GATE_HOLD_S * FW_FS)), int(round(FW_GATE_MAX_S * FW_FS))
+        self.g_hold = self.g_len = 0
+        self.armed, self.gated = True, False
+        self.gate_events = self.gate_n = self.gate_max = 0
+        self.n_on, self.gate_t = 0, []          # step 的次數 (= ANC 開始後的取樣數)、每次關上的時間 (秒)
         self.ref_wt = 1.0 - (1.0 - a_ref) ** e2.size
         self.err_lim = 10 ** (FW_TRIP_ERR_DB / 10)
         self.low_lim = 10 ** (FW_TRIP_LOW_DBFS / 10)
@@ -273,19 +296,41 @@ class FwGuards:
 
     def step(self, clipped, e2_band, y_sent):
         """一個 ANC 開著的取樣：clipped = 這個 y 被截斷 (不是防飽和縮放)，e2_band = 帶通後 Err 的平方，y_sent = 實際送出
-        的 y。第一次判定時回傳原因 ('clip'、'err'、'low')，否則 None；判定後只跑低通 (韌體也是)。"""
+        的 y。第一次判定時回傳原因 ('clip'、'err'、'low')，否則 None；判定後只跑低通 (韌體也是)。
+        之後 self.gated = 突發聲閘門關著 (這個取樣不更新 W)。"""
         s = y_sent                              # 之三的低通每個取樣都跑
         for (b0, b1, b2, _a0, a1, a2), z in zip(self.low_rows, self.low_z):
             o = b0 * s + z[0]
             z[0] = b1 * s - a1 * o + z[1]
             z[1] = b2 * s - a2 * o
             s = o
+        self.fast += self.a_fast * (e2_band - self.fast)   # 閘門的快平均也每個取樣都跑
+        self.gated = False
+        self.n_on += 1
         if self.reason is not None:
             return None
         self.clip += self.a * ((1.0 if clipped else 0.0) - self.clip)
         if self.on is None:                     # 之二的平均從基準起算
             self.on = self.ref / self.ref_wt if self.ref_wt > 0 else e2_band
-        self.on += self.a_on * (e2_band - self.on)
+        if self.gate:                           # 突發聲閘門 (和 anc_fxnlms.c 4b 的順序、計數相同)
+            loud = self.fast > self.gate_lim * self.on
+            if not self.armed:                  # 到上限放開後，等快平均回到門檻下才重新啟用
+                self.armed = not loud
+            elif loud or self.g_hold > 0:
+                if self.g_len == 0:
+                    self.gate_events += 1
+                    self.gate_t.append((self.n_on - 1) / FW_FS)
+                self.g_hold = self.hold_n if loud else self.g_hold - 1
+                self.gated = True
+                self.gate_n += 1
+                self.g_len += 1
+                self.gate_max = max(self.gate_max, self.g_len)
+                if self.g_len >= self.max_n:
+                    self.armed, self.g_hold, self.g_len = False, 0, 0
+            else:
+                self.g_len = 0
+        if not self.gated:
+            self.on += self.a_on * (e2_band - self.on)
         if self.clip > FW_TRIP_CLIP:
             self.reason = 'clip'
         elif self.ref_wt > 0.5 and self.on * self.ref_wt > self.err_lim * self.ref:
@@ -299,7 +344,7 @@ class FwGuards:
 
 def run_fw(x, d, s_hat, s_true, start_n, band=FW_REF_BAND, mu=FW_MU, taps=FW_W_TAPS, leak=FW_LEAK,
            eps=FW_EPSILON, limit=FW_OUTPUT_LIMIT, rescale=True, power='iir', leak_interval=FW_LEAK_INTERVAL,
-           f_delta=None, update_band=FW_UPDATE_BAND, guard=True, perturb=None, perturb_avg=0.0):
+           f_delta=None, update_band=FW_UPDATE_BAND, guard=True, gate=True, perturb=None, perturb_avg=0.0):
     """
     韌體的 FxNLMS (anc_fxnlms.c 的 ANC_Process_Block)，每個核心取樣的順序相同：y = W * u (u 含這一點) -> 限幅 / 防飽和
     -> e = d + S * y -> 發散保護 -> W -= mu e x' / (taps * Px' + eps)。power='window' 改用最後 taps 點 x'^2 的和
@@ -313,22 +358,23 @@ def run_fw(x, d, s_hat, s_true, start_n, band=FW_REF_BAND, mu=FW_MU, taps=FW_W_T
     音)，當下的 W 只是快照，停住 20 ms 內 f0 少降約 5 dB、6 f0 約 6 dB，兩個狀態間 H 不是定值。
 
     update_band (韌體 ANC_UPDATE_BAND，2026-12-03 起)：更新用的 e 與 x' 先過同一個參考帶通，Px' 也用帶通後的 x'，
-    W 學不到帶通外的頻率；False = 之前的韌體 (e 不濾波)。guard：韌體的三項發散保護 (FwGuards)，判定後 y 淡出、W 停住，
-    統計裡記下原因與時間；False = 不保護 (2026-12-03 以前的模擬)。
+    W 學不到帶通外的頻率；False = 之前的韌體 (e 不濾波)。guard：韌體的四項發散保護 (FwGuards)，判定後 y 淡出、W 停住，
+    統計裡記下原因與時間；False = 不保護 (2026-12-03 以前的模擬)。gate：guard 開著時加上突發聲閘門 (韌體 ANC_GATE，
+    2026-12-09)，關著的取樣 W 不更新、不累積漏洩，統計的 gate = FwGuards.gate_stats()；False = 2026-12-09 以前的韌體。
 
     f_delta = F - F̂ (核心取樣，第 0 階乘 y(n-1)，和 feedback_path.h 相同)：回授中和沒扣乾淨、留在參考麥的喇叭聲。
     韌體的參考是 u = 帶通(Ref + F * y - F̂ * y) = 帶通(錄音的 Ref) + (帶通 * f_delta) * y，x' = Ŝ * u，所以留下的部分
     隨 y 改變，要逐點算 (_run_fw_feedback)。None = 回授中和完全，u 與 x' 不受 y 影響，先整段算好。
 
     Returns:
-        tuple: (e, y, 統計 dict：capped、trip = (原因, ANC 開始後幾秒) 或 None)
+        tuple: (e, y, 統計 dict：capped、trip = (原因, ANC 開始後幾秒) 或 None、gate)
     """
     N, L, Ls = len(d), taps, len(s_true)
     u = band_filter(x, band)
     xf = signal.fftconvolve(u, s_hat)[:N]
     eband = CausalBand(band) if (update_band or guard) else None
     eb_pre = eband.prime(d[:start_n]) if eband is not None else np.zeros(0)   # ANC 開始前 y = 0，e = d
-    gd = FwGuards(eb_pre) if guard else None
+    gd = FwGuards(eb_pre, gate) if guard else None
     if f_delta is not None:
         if perturb:
             raise ValueError('perturb 不支援回授中和有誤差 (f_delta)')
@@ -408,15 +454,16 @@ def run_fw(x, d, s_hat, s_true, start_n, band=FW_REF_BAND, mu=FW_MU, taps=FW_W_T
         if (gd is not None and trip is None and (n - start_n) % FW_TRIP_W2_EVERY == 0
                 and gd.step_w2(float(w @ w) * lacc * lacc)):
             trip = (gd.reason, (n - start_n) / FW_FS)
-        if trip is not None or fr:
-            continue                        # W 從判定的這個取樣起停住 (擾動期間也停住)
+        if trip is not None or fr or (gd is not None and gd.gated):
+            continue                        # W 從判定的這個取樣起停住 (擾動期間、閘門關著時也停住)
         daxpy(xfp[n:n + L], w, a=-gain[n] * eu)
         lacc *= lk
         lc += 1
         if lc >= leak_interval:
             w *= lacc
             lacc, lc = 1.0, 0
-    return e, yp[Ls - 1:], {'capped': n_cap / max(N - start_n, 1), 'trip': trip}
+    return e, yp[Ls - 1:], {'capped': n_cap / max(N - start_n, 1), 'trip': trip,
+                            'gate': gd.gate_stats() if gd is not None else None}
 
 
 def _run_fw_feedback(d, s_hat, s_true, start_n, band, u0, xf0, f_delta, mu, L, leak, eps, limit, rescale,
@@ -486,7 +533,7 @@ def _run_fw_feedback(d, s_hat, s_true, start_n, band, u0, xf0, f_delta, mu, L, l
         if (gd is not None and trip is None and (n - start_n) % FW_TRIP_W2_EVERY == 0
                 and gd.step_w2(float(w @ w) * lacc * lacc)):
             trip = (gd.reason, (n - start_n) / FW_FS)
-        if trip is not None:
+        if trip is not None or (gd is not None and gd.gated):
             continue
         daxpy(xfp[n:n + L], w, a=-(mu / (pw * L + eps)) * eu)
         lacc *= lk
@@ -494,7 +541,8 @@ def _run_fw_feedback(d, s_hat, s_true, start_n, band, u0, xf0, f_delta, mu, L, l
         if lc >= leak_interval:
             w *= lacc
             lacc, lc = 1.0, 0
-    return e, yp[P:], {'capped': n_cap / max(N - start_n, 1), 'trip': trip}
+    return e, yp[P:], {'capped': n_cap / max(N - start_n, 1), 'trip': trip,
+                       'gate': gd.gate_stats() if gd is not None else None}
 
 
 class NotchBank:
@@ -529,8 +577,8 @@ class NotchBank:
 
 def run_fw_ospm(x, d, s_hat, s_true, start_n, mode, level_db, band=FW_REF_BAND, mu=FW_MU, taps=FW_W_TAPS,
                 leak=FW_LEAK, eps=FW_EPSILON, limit=FW_OUTPUT_LIMIT, rescale=True, leak_interval=FW_LEAK_INTERVAL,
-                update_band=FW_UPDATE_BAND, guard=True, ospm_mu=OSPM_MU, probe_band=None, track_f=(), seed=1,
-                notch_f0=None):
+                update_band=FW_UPDATE_BAND, guard=True, gate=True, ospm_mu=OSPM_MU, probe_band=None, track_f=(),
+                seed=1, notch_f0=None):
     """
     韌體的 FxNLMS (run_fw，回授中和完全) 加上線上 Ŝ (online secondary-path modeling，Eriksson 的做法)：喇叭另外送出
     帶通的白雜訊 v (探測雜訊)，Ŝ 用 NLMS 學 v 到 Err 的路徑：
@@ -547,9 +595,11 @@ def run_fw_ospm(x, d, s_hat, s_true, start_n, mode, level_db, band=FW_REF_BAND, 
     探測聲，Ŝ 正好在音的頻率學歪 (2026-12-08 測試：6 f0 的相位 5 秒內飄到 +152 度)。Ma & Xiao 2017 用帶通濾波器組
     抽出殘留的音，做的是同一件事。
     track_f：每 OSPM_TRACK_S 秒記下 Ŝ 在這些頻率對真實 S 的相位差，連同帶通內 |Ŝ - S|^2 / |S|^2 與探測的 rms。
+    gate：突發聲閘門 (見 run_fw)，用 f 判斷；關著時 W、Ŝ 都不更新，scaled 的探測增益也不調 (韌體沒有線上 Ŝ，照閘門
+    「不學突發聲」的用意一起停)。
 
     Returns:
-        tuple: (e, 送出的 y + v, 統計 dict：capped、trip、probe_rms (最後 20 秒 v 的 rms)、track)
+        tuple: (e, 送出的 y + v, 統計 dict：capped、trip、gate、probe_rms (最後 20 秒 v 的 rms)、track)
     """
     N, L, Ls, Lh = len(d), taps, len(s_true), len(s_hat)
     u = band_filter(x, band)
@@ -571,7 +621,7 @@ def run_fw_ospm(x, d, s_hat, s_true, start_n, mode, level_db, band=FW_REF_BAND, 
     xfp[L - 1:L - 1 + start_n] = xf_pre
     pw = float(signal.lfilter([1 - FW_PWR_ALPHA], [1, -FW_PWR_ALPHA], xf_pre ** 2)[-1]) if start_n else 0.0
     eb_pre = eband.prime(d[:start_n]) if eband is not None else np.zeros(0)
-    gd = FwGuards(eb_pre) if guard else None
+    gd = FwGuards(eb_pre, gate) if guard else None
     w = np.zeros(L)
     e = np.array(d, dtype=np.float64)
     ysent = np.zeros(N)
@@ -673,7 +723,7 @@ def run_fw_ospm(x, d, s_hat, s_true, start_n, mode, level_db, band=FW_REF_BAND, 
             trip = (gd.reason, (n - start_n) / FW_FS)
         if (n - start_n) % every == 0 and n > start_n:
             track(n)
-        if trip is not None:
+        if trip is not None or (gd is not None and gd.gated):
             continue
         daxpy(xfp[n:n + L], w, a=-(mu / (pw * L + eps)) * eu)
         lacc *= lk
@@ -690,6 +740,7 @@ def run_fw_ospm(x, d, s_hat, s_true, start_n, mode, level_db, band=FW_REF_BAND, 
     track(N - 1)
     tail = vp[Lh - 1 + max(start_n, N - 20 * FW_FS):Lh - 1 + N]     # 最後 20 秒的探測雜訊
     return e, ysent, {'capped': n_cap / max(N - start_n, 1), 'trip': trip,
+                      'gate': gd.gate_stats() if gd is not None else None,
                       'probe_rms': float(np.sqrt(np.mean(tail ** 2))),
                       'track': {k: np.array(v) for k, v in trk.items()}}
 
@@ -1201,7 +1252,9 @@ def main():
     ap.add_argument('--no-update-band', action='store_true',
                     help='fw 用 2026-12-03 以前的更新：e 不濾波 (韌體 ANC_UPDATE_BAND 0)')
     ap.add_argument('--no-fw-guard', action='store_true',
-                    help='fw 不模擬韌體的三項發散保護 (判定後淡出、W 停住；2026-12-03 以前的模擬沒有)')
+                    help='fw 不模擬韌體的四項發散保護 (判定後淡出、W 停住；2026-12-03 以前的模擬沒有)，也沒有突發聲閘門')
+    ap.add_argument('--no-gate', action='store_true',
+                    help='fw 不模擬突發聲閘門 (韌體 ANC_GATE 0，2026-12-09 以前)：拍手之類的突發聲照常進之二的平均與 W 的更新')
     ap.add_argument('--tach-band', default='150-4000', help='tach 開哪些階：k f0 在這個範圍內 (Hz)，預設 150-4000')
     ap.add_argument('--orders', default=None, help='tach 只開這些階 (仍要在 --tach-band 內)，例如 1,6；預設全部')
     ap.add_argument('--no-guard', action='store_true', help='tach 不加逐階發散保護 (見 run_tach)')
@@ -1369,7 +1422,8 @@ def main():
     print(f"  ANC 從 {a.start:g} 秒開始；fw = 韌體 FxNLMS (參考帶通 {a.band} Hz，mu {a.fw_mu:g}，"
           + ("e 不濾波 (舊)" if a.no_update_band else "W 只學帶通內") + "，"
           + ("不模擬發散保護" if a.no_fw_guard else
-             "四項發散保護" + ("；ANC 開始前不到 1.4 秒，之二不判定" if a.start < 1.4 else "")) + ")；"
+             "四項發散保護" + ("" if a.no_gate else f"與突發聲閘門 ({FW_GATE_DB:g} dB)")
+             + ("；ANC 開始前不到 1.4 秒，之二不判定" if a.start < 1.4 else "")) + ")；"
           f"tach = 窄頻 FxLMS，k f0 在 {tach_band[0]:g}-{tach_band[1]:g} Hz 的"
           + (f"第 {a.orders} 階" if a.orders else "階") + f"，步長正規化的底 = {floor_txt}，"
           + (f"步長依轉速縮放到預測最大放大 {max_db:g} dB 以下" if max_db is not None else "步長不縮放"))
@@ -1381,7 +1435,7 @@ def main():
     if not a.no_fw:
         t0 = time.time()
         e, y, st = run_fw(x, d, s_hat, s_true, start_n, band=fw_band, mu=a.fw_mu, f_delta=f_delta,
-                          update_band=not a.no_update_band, guard=not a.no_fw_guard)
+                          update_band=not a.no_update_band, guard=not a.no_fw_guard, gate=not a.no_gate)
         sims['fw'], stats['fw'] = e, dict(st, y=y, sec=time.time() - t0)
     if a.ospm and not a.no_fw:
         print(f"  線上 Ŝ：探測雜訊在 {a.band} Hz，Ŝ 的 NLMS 步長 {a.ospm_mu:g}；W 的更新與之二用扣掉估計探測聲的 f")
@@ -1394,7 +1448,8 @@ def main():
             t0 = time.time()
             name = f'fw {mode}{float(lv):+g}dB' + (' notch' if notch else '')
             e, y, st = run_fw_ospm(x, d, s_hat, s_true, start_n, mode, float(lv), band=fw_band, mu=a.fw_mu,
-                                   update_band=not a.no_update_band, guard=not a.no_fw_guard, ospm_mu=a.ospm_mu,
+                                   update_band=not a.no_update_band, guard=not a.no_fw_guard, gate=not a.no_gate,
+                                   ospm_mu=a.ospm_mu,
                                    track_f=(f0_med, 6 * f0_med), notch_f0=f0_notch if notch else None)
             sims[name], stats[name] = e, dict(st, y=y, sec=time.time() - t0)
     pert = None
@@ -1415,7 +1470,7 @@ def main():
               + (f"停住前 {a.perturb_avg:g} 秒的平均" if a.perturb_avg > 0 else "當下的 W"))
         t0 = time.time()
         e, y, st = run_fw(x, d, s_hat, s_true, start_n, band=fw_band, mu=a.fw_mu,
-                          update_band=not a.no_update_band, guard=not a.no_fw_guard, perturb=ev,
+                          update_band=not a.no_update_band, guard=not a.no_fw_guard, gate=not a.no_gate, perturb=ev,
                           perturb_avg=a.perturb_avg)
         sims['fw perturb'], stats['fw perturb'] = e, dict(st, y=y, sec=time.time() - t0)
         hi = max(b[1] for b in fw_band)
@@ -1449,6 +1504,11 @@ def main():
         if 'trip' in st and not a.no_fw_guard:
             extra += ('；發散保護沒有判定' if st['trip'] is None else
                       f"；發散保護判定：{FwGuards.NAMES[st['trip'][0]]}，ANC 開始後 {st['trip'][1]:.2f} 秒 (之後 y = 0)")
+        if st.get('gate'):
+            gn, gms, gmax, gt = st['gate']
+            extra += (f"；閘門關 {gn} 次、共 {gms:.0f} ms (最長 {gmax:.0f} ms；ANC 開始後 "
+                      + '、'.join(f"{t:.2f}" for t in gt[:6]) + (' 等' if gn > 6 else '') + " 秒)"
+                      if gn else '；閘門沒有關')
         if 'trips' in st:
             extra += '；保護關掉：' + ('、'.join(f"{k} f0 ({t:.2f} 秒，f0 {f:.0f} Hz)" for k, t, f in st['trips'][:8])
                                     + (f" 等 {len(st['trips'])} 次" if len(st['trips']) > 8 else '')
